@@ -1,0 +1,83 @@
+name: Shorts Autopilot - Evening
+
+# Independent workflow: builds and publishes exactly ONE Short. Has its own
+# concurrency group (lock), its own checkpoint file (checkpoint_evening.json),
+# and its own log file (autopilot_evening.log). A failure here never blocks
+# or is blocked by the Morning/Afternoon workflows - each recovers on its own
+# next scheduled run.
+
+on:
+  schedule:
+    - cron: "0 21 * * *"   # 21:00 UTC daily
+  workflow_dispatch: {}
+
+concurrency:
+  group: shorts-autopilot-evening
+  cancel-in-progress: false
+
+jobs:
+  publish-evening-short:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run Evening Short (single video)
+        env:
+          SHORT_SLOT: evening
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          PIXABAY_API_KEY: ${{ secrets.PIXABAY_API_KEY }}
+          YOUTUBE_CLIENT_SECRET_B64: ${{ secrets.YOUTUBE_CLIENT_SECRET_B64 }}
+          YOUTUBE_TOKEN_B64: ${{ secrets.YOUTUBE_TOKEN_B64 }}
+        run: python shorts_autopilot.py
+
+      - name: Upload Evening log (own logs)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: autopilot-evening-log-${{ github.run_id }}
+          path: autopilot_evening.log
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Commit state, checkpoint and lock files
+        if: always()
+        run: |
+          git config user.name "shorts-autopilot-bot"
+          git config user.email "actions@users.noreply.github.com"
+          git add -A -- \
+            checkpoint_evening.json \
+            .autopilot_evening.lock \
+            daily_plan.json \
+            content_history.json \
+            used_topics.txt \
+            title_variants.json \
+            topic_performance.json \
+            series_state.json \
+            last_upload.json \
+            video_topics.json \
+            channel_stats.json \
+            viral_hooks_cache.json \
+            comment_insights.json \
+            model_learnings.json \
+            best_post_hour.json \
+            dashboard.html \
+            start_date.txt \
+            exports 2>/dev/null || true
+          git diff --cached --quiet || git commit -m "Evening Short: update state/checkpoint [skip ci]"
+          git push
