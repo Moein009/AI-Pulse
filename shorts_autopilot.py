@@ -194,7 +194,7 @@ def _build_http_session() -> requests.Session:
 
 HTTP_SESSION = _build_http_session()
 
-TEXT_MODEL = "gemini-3.5-flash-lite"          # free tier, text only, no video generation
+TEXT_MODEL = "gemini-2.5-flash"                # free tier, text only, no video generation
 
 # --- Feature #8: fixed branded voice instead of picking fully at random ---
 # One main voice keeps the channel sounding consistent (like a real host),
@@ -348,6 +348,87 @@ DEDUP_HISTORY_WINDOW = 200
 CONTENT_HISTORY_LIMIT = DEDUP_HISTORY_WINDOW + DAILY_SHORTS_COUNT  # small buffer over the window
 MAX_DEDUP_REGEN_ATTEMPTS = 2  # extra script regenerations if content looks duplicated
 
+# --- Gemini resilience: failed-run reporting + per-slot script cache ------
+# A single Short failing (e.g. Gemini still down after all retries) must
+# never take down the other 2 Shorts for the day. Every failure funnels
+# through produce_and_publish_short()'s fail() closure, which records it
+# here instead of raising further - the caller (_run_today_body) just
+# treats this slot as "failed" and moves on to the next Short.
+FAILED_RUNS_FILE = "failed_runs.json"
+FAILED_RUNS_MAX_ENTRIES = 200
+
+# If a script was already successfully generated for a given (day, slot)
+# but a LATER stage failed (TTS/ffmpeg/upload/etc.) and this slot gets
+# retried - by a checkpoint recovery, a re-dispatched workflow run, or a
+# retried step - reuse that exact script instead of asking Gemini to
+# regenerate an equivalent one. Keeps quota usage flat across retries.
+SCRIPT_CACHE_FILE = "script_cache.json"
+SCRIPT_CACHE_MAX_ENTRIES = 50
+
+
+def record_failed_run(slot_index: int, topic: str, reason: str):
+    """Appends a record of a failed Short so failures are visible/auditable
+    without stopping the rest of the day's run. Bounded size, oldest
+    entries dropped first, same pattern as the other history files."""
+    runs = _load_json(FAILED_RUNS_FILE, [])
+    if not isinstance(runs, list):
+        runs = []
+    runs.append({
+        "date": str(date.today()),
+        "slot": SHORT_SLOT or slot_index + 1,
+        "slot_index": slot_index,
+        "topic": topic,
+        "reason": reason[:500],
+        "timestamp": time.time(),
+    })
+    runs = runs[-FAILED_RUNS_MAX_ENTRIES:]
+    _save_json(FAILED_RUNS_FILE, runs)
+
+
+def _script_cache_key(slot_index: int) -> str:
+    return f"{date.today()}_{slot_index}"
+
+
+def get_cached_script(slot_index: int, topic: str):
+    """Returns (num_segments, script_tuple) if a script was already
+    generated and accepted for this exact (today, slot) earlier - even in
+    a previous, failed run - and it was for the same topic. None
+    otherwise. Avoids re-asking Gemini for a script it already wrote."""
+    cache = _load_json(SCRIPT_CACHE_FILE, {})
+    entry = cache.get(_script_cache_key(slot_index))
+    if not entry or entry.get("topic") != topic:
+        return None
+    script = entry.get("script")
+    if not script or len(script) != 8:
+        return None
+    return entry.get("num_segments"), tuple(script)
+
+
+def save_cached_script(slot_index: int, topic: str, num_segments: int, script: tuple):
+    cache = _load_json(SCRIPT_CACHE_FILE, {})
+    cache[_script_cache_key(slot_index)] = {
+        "topic": topic,
+        "num_segments": num_segments,
+        "script": list(script),
+        "cached_at": str(date.today()),
+    }
+    if len(cache) > SCRIPT_CACHE_MAX_ENTRIES:
+        # dicts preserve insertion order - drop the oldest entries first.
+        for stale_key in list(cache.keys())[: len(cache) - SCRIPT_CACHE_MAX_ENTRIES]:
+            del cache[stale_key]
+    _save_json(SCRIPT_CACHE_FILE, cache)
+
+
+def clear_cached_script(slot_index: int):
+    """Called once a slot finishes successfully - its cached script is no
+    longer needed (the slot won't be retried), so drop it instead of
+    leaving dead weight in the cache file."""
+    cache = _load_json(SCRIPT_CACHE_FILE, {})
+    key = _script_cache_key(slot_index)
+    if key in cache:
+        del cache[key]
+        _save_json(SCRIPT_CACHE_FILE, cache)
+
 
 
 def validate_startup_config() -> None:
@@ -449,16 +530,19 @@ client = genai.Client(api_key=GEMINI_API_KEY)
 # --- Free-tier rate-limit / quota handling ----------------------------------
 # The Gemini free tier enforces two different limits, and they need two
 # different responses:
-#   - a per-MINUTE request-rate limit -> transient, worth waiting out with a
-#     real backoff (not rapid-fire retries that just get 429'd again).
+#   - a per-MINUTE request-rate limit, or a transient 503 UNAVAILABLE/
+#     connection blip -> transient, worth waiting out with a real backoff
+#     (not rapid-fire retries that just fail again immediately).
 #   - the per-DAY free-tier request quota -> not transient, will not clear up
 #     in seconds/minutes, so retrying is pointless and just wastes time -
 #     the run should fail fast with a clear message instead.
 # Every single call to Gemini in this script goes through
 # generate_content_with_retry() below instead of calling
-# client.models.generate_content() directly, so both cases are handled
+# client.models.generate_content() directly, so all cases are handled
 # consistently everywhere.
-GEMINI_RATE_LIMIT_BACKOFF_SECONDS = [60, 120, 300]  # real backoff: 1min, then 2min, then 5min
+# Required retry schedule: attempt 1 waits 10s, attempt 2 waits 30s,
+# attempt 3 waits 60s, attempt 4 waits 120s (4 retries after the first try).
+GEMINI_RATE_LIMIT_BACKOFF_SECONDS = [10, 30, 60, 120]
 MIN_SECONDS_BETWEEN_GEMINI_CALLS = 4  # small floor delay so back-to-back calls don't immediately re-trigger the per-minute limit
 _last_gemini_call_at = 0.0
 
@@ -478,21 +562,51 @@ def _is_daily_quota_error(msg: str) -> bool:
     return "perday" in lowered or "daily" in lowered or "requestsperday" in lowered
 
 
+def _is_transient_gemini_error(e: Exception) -> bool:
+    """True for anything worth retrying with backoff: 429 RESOURCE_EXHAUSTED
+    (rate limit), 503 UNAVAILABLE (Gemini overloaded/high demand), 500/502/
+    504 server-side hiccups, and connection-level failures (timeouts, resets,
+    DNS blips) - as opposed to a real/permanent error (bad request, invalid
+    API key, malformed schema) that retrying would never fix."""
+    msg = str(e)
+    lowered = msg.lower()
+    if "429" in msg or "resource_exhausted" in lowered or "rate limit" in lowered:
+        return True
+    if "503" in msg or "unavailable" in lowered or "overloaded" in lowered or "high demand" in lowered:
+        return True
+    if re.search(r"\b(500|502|504)\b", msg) or "internal error" in lowered or "bad gateway" in lowered:
+        return True
+    if "deadline_exceeded" in lowered or "timeout" in lowered or "timed out" in lowered:
+        return True
+    if "connection" in lowered or "reset by peer" in lowered or "temporarily unavailable" in lowered:
+        return True
+    # Common transient network exception classes (requests/httpx/socket/ssl)
+    # raised underneath the SDK - matched by type name so we don't need a
+    # hard dependency on every possible exception class the SDK might use.
+    type_name = type(e).__name__.lower()
+    if any(k in type_name for k in ("timeout", "connectionerror", "connecterror", "readerror",
+                                     "remoteprotocolerror", "sslerror", "gaierror")):
+        return True
+    return False
+
+
 def generate_content_with_retry(**kwargs):
-    """Thin wrapper around client.models.generate_content() that:
-    - retries a per-minute rate limit (429) with a real backoff schedule
-      (60s, then 120s, then 300s) instead of firing several quick attempts
-      back to back, which would just hit the same limit again;
-    - immediately raises GeminiDailyQuotaExhausted (no retries at all) if
-      the 429 is actually the per-DAY free-tier quota, since waiting
-      minutes will not help;
-    - raises any non-rate-limit error immediately, unchanged, so existing
-      callers' own try/except and QC-retry logic still behaves as before.
+    """Thin wrapper around client.models.generate_content() that every
+    Gemini generateContent call in this script goes through. Handles:
+    - 429 RESOURCE_EXHAUSTED (per-minute rate limit), 503 UNAVAILABLE
+      (high demand), and other transient/connection errors - retried
+      automatically with exponential backoff (10s, 30s, 60s, 120s);
+    - the per-DAY free-tier quota being exhausted - raised immediately as
+      GeminiDailyQuotaExhausted with NO retries, since waiting up to 120s
+      will never help a quota that resets on a ~24h cycle;
+    - any other (non-transient) error - raised immediately, unchanged, so
+      existing callers' own try/except and QC-retry logic still behaves
+      as before.
     """
     global _last_gemini_call_at
 
     last_error = None
-    max_attempts = len(GEMINI_RATE_LIMIT_BACKOFF_SECONDS) + 1  # 1 first try + N real-backoff retries
+    max_attempts = len(GEMINI_RATE_LIMIT_BACKOFF_SECONDS) + 1  # 1 first try + 4 backoff retries
     for attempt in range(1, max_attempts + 1):
         # Small floor delay between any two Gemini calls, rate-limit or not.
         elapsed = time.monotonic() - _last_gemini_call_at
@@ -506,11 +620,11 @@ def generate_content_with_retry(**kwargs):
             _last_gemini_call_at = time.monotonic()
             last_error = e
             msg = str(e)
-            is_rate_limit = "429" in msg or "RESOURCE_EXHAUSTED" in msg or "rate limit" in msg.lower()
-            if not is_rate_limit:
-                raise
 
-            if _is_daily_quota_error(msg):
+            if not _is_transient_gemini_error(e):
+                raise  # real/permanent error - no point retrying
+
+            if ("429" in msg or "resource_exhausted" in msg.lower()) and _is_daily_quota_error(msg):
                 log.error(f"Gemini free-tier DAILY quota is exhausted - will not keep retrying: {msg[:300]}")
                 raise GeminiDailyQuotaExhausted(
                     "Gemini free-tier daily request quota is exhausted for this "
@@ -520,7 +634,7 @@ def generate_content_with_retry(**kwargs):
                 ) from e
 
             if attempt > len(GEMINI_RATE_LIMIT_BACKOFF_SECONDS):
-                raise  # out of real-backoff retries for this per-minute rate limit
+                raise  # out of retries for this transient error
 
             wait = GEMINI_RATE_LIMIT_BACKOFF_SECONDS[attempt - 1]
             # Gemini's error payload sometimes includes its own suggested
@@ -530,7 +644,7 @@ def generate_content_with_retry(**kwargs):
             if match:
                 wait = max(wait, int(match.group(1)) + 2)
             log.warning(
-                f"Gemini per-minute rate limit hit (retry {attempt}/{len(GEMINI_RATE_LIMIT_BACKOFF_SECONDS)}) "
+                f"Gemini request hit a transient error (retry {attempt}/{len(GEMINI_RATE_LIMIT_BACKOFF_SECONDS)}) "
                 f"- waiting {wait}s before retrying: {msg[:200]}"
             )
             time.sleep(wait)
@@ -1573,6 +1687,10 @@ def write_script_and_queries(
             tags = tags[:3]
 
             return title, alt_titles, tags, lines, queries, hook_type, caption, pinned_comment, used_cta_style
+        except GeminiDailyQuotaExhausted:
+            # Not a content-quality issue - retrying QC-style will not help
+            # and just wastes time once the daily quota is gone.
+            raise
         except Exception as e:
             last_error = e
             log.warning(f"Script generation attempt {attempt} failed QC: {e}")
@@ -3316,6 +3434,20 @@ def _run_today_body():
     else:
         log.warning(f"Published {published}/{DAILY_SHORTS_COUNT} Shorts today.")
 
+    # Required end-of-run report: how many of today's 3 Shorts succeeded vs
+    # failed, based on the plan's current per-slot status (this reflects
+    # the whole day's progress across all slots, whether they ran in this
+    # one process - legacy no-SHORT_SLOT mode - or across the separate
+    # morning/afternoon/evening workflow runs).
+    successful_count = sum(1 for s in plan["topics"] if s.get("status") == "done")
+    failed_count = sum(1 for s in plan["topics"] if s.get("status") == "failed")
+    summary = (
+        f"Successful Shorts: {successful_count}/{DAILY_SHORTS_COUNT}\n"
+        f"Failed Shorts: {failed_count}/{DAILY_SHORTS_COUNT}"
+    )
+    log.info(summary)
+    print(summary)
+
 
 def produce_and_publish_short(
     slot_index: int,
@@ -3348,40 +3480,57 @@ def produce_and_publish_short(
     def fail(message: str):
         log.error(f"[Short {slot_index + 1}] {message}")
         notify_telegram(f"❌ Shorts autopilot failed ({date.today()}, short {slot_index + 1}): {message}")
+        record_failed_run(slot_index, topic, message)
         if not KEEP_FAILED_WORKDIRS:
             _safe_rmtree(workdir)
 
     title = alt_titles = tags = lines = queries = hook_type = caption = pinned_comment = None
     num_segments = None
-    for gen_attempt in range(1, MAX_DEDUP_REGEN_ATTEMPTS + 2):
-        try:
-            num_segments, script = choose_best_script_variant(
-                topic, series_label,
-                competitor_hooks=competitor_hooks,
-                comment_insight_summary=comment_summary,
-                model_learnings=model_learnings,
-                persona_name=persona_name,
-                persona_description=persona_description,
-                retention_insight=retention_insight,
-            )
-            title, alt_titles, tags, lines, queries, hook_type, caption, pinned_comment = script
-        except Exception as e:
-            fail(f"Script generation failed: {e}")
-            return None
 
-        # Prevent duplicate topics/titles/hooks/descriptions/hashtags: both
-        # against earlier Shorts published today and against recent history.
-        if not script_looks_duplicated(title, hook_type, caption, tags, used_today, content_history):
-            break
-        log.warning(
-            f"[Short {slot_index + 1}] Generated content duplicated an earlier Short today "
-            f"(attempt {gen_attempt}) - regenerating."
-        )
+    # Quota-friendly retry: if a script was already generated and accepted
+    # for this exact slot/topic earlier today (e.g. this same run failed
+    # at a later stage and got retried, or a previous invocation of this
+    # slot's workflow failed after Gemini succeeded), reuse it instead of
+    # spending another Gemini call regenerating an equivalent script.
+    cached = get_cached_script(slot_index, topic)
+    if cached:
+        num_segments, script = cached
+        title, alt_titles, tags, lines, queries, hook_type, caption, pinned_comment = script
+        log.info(f"[Short {slot_index + 1}] Reusing cached script for this topic "
+                 f"(avoids regenerating after a previous retry).")
     else:
-        log.warning(
-            f"[Short {slot_index + 1}] Still duplicated after {MAX_DEDUP_REGEN_ATTEMPTS} "
-            f"regenerations - proceeding anyway."
-        )
+        for gen_attempt in range(1, MAX_DEDUP_REGEN_ATTEMPTS + 2):
+            try:
+                num_segments, script = choose_best_script_variant(
+                    topic, series_label,
+                    competitor_hooks=competitor_hooks,
+                    comment_insight_summary=comment_summary,
+                    model_learnings=model_learnings,
+                    persona_name=persona_name,
+                    persona_description=persona_description,
+                    retention_insight=retention_insight,
+                )
+                title, alt_titles, tags, lines, queries, hook_type, caption, pinned_comment = script
+            except Exception as e:
+                fail(f"Script generation failed: {e}")
+                return None
+
+            # Prevent duplicate topics/titles/hooks/descriptions/hashtags: both
+            # against earlier Shorts published today and against recent history.
+            if not script_looks_duplicated(title, hook_type, caption, tags, used_today, content_history):
+                break
+            log.warning(
+                f"[Short {slot_index + 1}] Generated content duplicated an earlier Short today "
+                f"(attempt {gen_attempt}) - regenerating."
+            )
+        else:
+            log.warning(
+                f"[Short {slot_index + 1}] Still duplicated after {MAX_DEDUP_REGEN_ATTEMPTS} "
+                f"regenerations - proceeding anyway."
+            )
+        # Cache the accepted script so a retry of this same slot/topic
+        # later today (after a non-script failure) doesn't call Gemini again.
+        save_cached_script(slot_index, topic, num_segments, script)
 
     mark_topic_used(topic)
     used_today["titles"].append(title)
@@ -3481,6 +3630,7 @@ def produce_and_publish_short(
             log.warning(f"[Short {slot_index + 1}] Recording stats for the new upload failed (non-fatal): {e}")
         if series_label:
             advance_series()
+        clear_cached_script(slot_index)
         notify_telegram(f"✅ Uploaded today's Short {slot_index + 1}/{DAILY_SHORTS_COUNT}: https://youtu.be/{video_id}")
         _safe_rmtree(workdir)
         return video_id
