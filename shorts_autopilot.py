@@ -194,7 +194,7 @@ def _build_http_session() -> requests.Session:
 
 HTTP_SESSION = _build_http_session()
 
-TEXT_MODEL = "gemini-2.5-flash-lite"                # free tier, text only, no video generation
+TEXT_MODEL = "gemini-3.5-flash-lite"                # free tier, text only, no video generation
 
 # --- Feature #8: fixed branded voice instead of picking fully at random ---
 # One main voice keeps the channel sounding consistent (like a real host),
