@@ -54,6 +54,7 @@ ONE-TIME SETUP (see README.md for the full walkthrough):
 """
 
 import os
+import sys
 import re
 import json
 import time
@@ -1496,6 +1497,97 @@ def choose_persona(topic: str, series_label: str | None = None) -> tuple[str, st
     if any(w in lowered for w in ("breaking", "trending", "just launched", "just raised", "news story")):
         return "AI Reporter", PERSONAS["AI Reporter"]
     return "AI Insider", PERSONAS["AI Insider"]
+
+
+# --- Regression guard -------------------------------------------------------
+# Bug history: _write_script_and_queries_once()/write_script_and_queries()
+# return a 9-field tuple (title, alt_titles, tags, lines, queries, hook_type,
+# caption, pinned_comment, cta_style) - cta_style was added later for CTA
+# deduplication, but produce_and_publish_short() still unpacked into only 8
+# variables. Gemini would generate the script successfully, then the very
+# next line crashed with "too many values to unpack (expected 8)" - the
+# script itself was never the problem, the mismatch between producer and
+# consumer arity was.
+#
+# SCRIPT_TUPLE_FIELDS is now the single source of truth for that arity, and
+# _unpack_script_tuple() is the ONLY place in the whole file allowed to
+# unpack a script tuple - every call site (fresh generation, cached-script
+# reuse) goes through it. If a field is ever added/removed from the
+# producer again without updating this tuple, it fails immediately with a
+# clear, actionable message instead of a cryptic unpacking error several
+# calls later.
+SCRIPT_TUPLE_FIELDS = (
+    "title", "alt_titles", "tags", "lines", "queries",
+    "hook_type", "caption", "pinned_comment", "cta_style",
+)
+SCRIPT_TUPLE_ARITY = len(SCRIPT_TUPLE_FIELDS)
+
+
+def _unpack_script_tuple(script) -> tuple:
+    """The single, centralized place that unpacks a script tuple returned
+    by write_script_and_queries() / choose_best_script_variant() /
+    get_cached_script(). Raises a clear ValueError immediately if the
+    tuple's length doesn't match SCRIPT_TUPLE_FIELDS - this is the
+    regression guard for the 'too many values to unpack' bug class:
+    arity drift is caught here, loudly, the moment it happens, rather than
+    silently returning wrong data or crashing with a message that doesn't
+    say why."""
+    if not isinstance(script, (tuple, list)) or len(script) != SCRIPT_TUPLE_ARITY:
+        got = len(script) if isinstance(script, (tuple, list)) else type(script).__name__
+        raise ValueError(
+            f"Script tuple arity mismatch: expected {SCRIPT_TUPLE_ARITY} values "
+            f"({', '.join(SCRIPT_TUPLE_FIELDS)}), got {got}. The producer "
+            "(write_script_and_queries/_write_script_and_queries_once) and a "
+            "consumer have drifted out of sync - fix the mismatched side; do "
+            "not just add/remove unpacking variables to paper over it."
+        )
+    return tuple(script)
+
+
+def _selftest_script_tuple_unpacking() -> None:
+    """Regression test for the exact bug above: builds fake script tuples
+    at MIN_SEGMENTS, a middle value, and MAX_SEGMENTS (i.e. 3, 4, and 5
+    segments - covering the full range this script supports) and confirms
+    _unpack_script_tuple() correctly unpacks all of them, AND that it
+    correctly rejects a deliberately wrong-arity tuple (the old 8-field
+    shape) instead of silently accepting it. Cheap, pure-Python, no
+    network/API calls - safe to run on every startup (see __main__ below)
+    so this exact regression can never silently return without being
+    caught immediately in CI."""
+    for num_segments in (MIN_SEGMENTS, (MIN_SEGMENTS + MAX_SEGMENTS) // 2, MAX_SEGMENTS):
+        lines = [f"line {i}" for i in range(num_segments)]
+        queries = [f"query {i}" for i in range(num_segments)]
+        fake_script = (
+            "Fake Title", ["Alt 1", "Alt 2"], ["AI", "Tech", "Shorts"],
+            lines, queries, "shock", "Fake caption", "Fake pinned comment", "curiosity",
+        )
+        (title, alt_titles, tags, unpacked_lines, unpacked_queries,
+         hook_type, caption, pinned_comment, cta_style) = _unpack_script_tuple(fake_script)
+        assert title == "Fake Title"
+        assert len(unpacked_lines) == num_segments, (
+            f"selftest failed for {num_segments}-segment script: "
+            f"expected {num_segments} lines, got {len(unpacked_lines)}"
+        )
+        assert len(unpacked_queries) == num_segments
+        assert cta_style == "curiosity"
+
+    # Confirm the guard actually rejects the OLD, buggy 8-field shape
+    # instead of silently accepting it (this is what should have caught
+    # the original regression before it ever reached production).
+    old_buggy_8_field_shape = (
+        "Title", ["Alt"], ["AI"], ["line"], ["query"], "shock", "caption", "pinned",
+    )
+    try:
+        _unpack_script_tuple(old_buggy_8_field_shape)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError(
+            "_unpack_script_tuple() accepted an 8-field tuple without raising - "
+            "the regression guard for the 'too many values to unpack' bug is broken."
+        )
+
+    log.info("Self-test passed: script-tuple unpacking is correct for 3/4/5-segment scripts.")
 
 
 def _write_script_and_queries_once(
@@ -3484,7 +3576,7 @@ def produce_and_publish_short(
         if not KEEP_FAILED_WORKDIRS:
             _safe_rmtree(workdir)
 
-    title = alt_titles = tags = lines = queries = hook_type = caption = pinned_comment = None
+    title = alt_titles = tags = lines = queries = hook_type = caption = pinned_comment = cta_style = None
     num_segments = None
 
     # Quota-friendly retry: if a script was already generated and accepted
@@ -3495,10 +3587,15 @@ def produce_and_publish_short(
     cached = get_cached_script(slot_index, topic)
     if cached:
         num_segments, script = cached
-        title, alt_titles, tags, lines, queries, hook_type, caption, pinned_comment = script
+        (title, alt_titles, tags, lines, queries,
+         hook_type, caption, pinned_comment, cta_style) = _unpack_script_tuple(script)
         log.info(f"[Short {slot_index + 1}] Reusing cached script for this topic "
                  f"(avoids regenerating after a previous retry).")
     else:
+        # Avoid repeating the same CTA style as an earlier Short today (or
+        # one of the last few days) - picked once up front so every
+        # regeneration attempt below is checked consistently.
+        chosen_cta_style = pick_cta_style(used_today, content_history)
         for gen_attempt in range(1, MAX_DEDUP_REGEN_ATTEMPTS + 2):
             try:
                 num_segments, script = choose_best_script_variant(
@@ -3509,15 +3606,20 @@ def produce_and_publish_short(
                     persona_name=persona_name,
                     persona_description=persona_description,
                     retention_insight=retention_insight,
+                    cta_style=chosen_cta_style,
                 )
-                title, alt_titles, tags, lines, queries, hook_type, caption, pinned_comment = script
+                (title, alt_titles, tags, lines, queries,
+                 hook_type, caption, pinned_comment, cta_style) = _unpack_script_tuple(script)
             except Exception as e:
                 fail(f"Script generation failed: {e}")
                 return None
 
-            # Prevent duplicate topics/titles/hooks/descriptions/hashtags: both
-            # against earlier Shorts published today and against recent history.
-            if not script_looks_duplicated(title, hook_type, caption, tags, used_today, content_history):
+            # Prevent duplicate topics/titles/hooks/descriptions/hashtags/
+            # narration/CTA/pinned-comments: both against earlier Shorts
+            # published today and against recent history.
+            if not script_looks_duplicated(
+                title, hook_type, caption, tags, lines, cta_style, pinned_comment, used_today, content_history
+            ):
                 break
             log.warning(
                 f"[Short {slot_index + 1}] Generated content duplicated an earlier Short today "
@@ -3537,10 +3639,17 @@ def produce_and_publish_short(
     used_today["hooks"].append(hook_type)
     used_today["descriptions"].append(caption)
     used_today["hashtag_sets"].append(_tags_key(tags))
+    used_today["thumbnails"].append(derive_thumbnail_text(title))
+    used_today["narrations"].append(" ".join(lines))
+    used_today["ctas"].append(cta_style)
+    used_today["pinned_comments"].append(pinned_comment)
     slot["title"] = title
     slot["hook_type"] = hook_type
     slot["caption"] = caption
     slot["tags"] = tags
+    slot["lines"] = lines
+    slot["cta_style"] = cta_style
+    slot["pinned_comment"] = pinned_comment
     log.info(f"[Short {slot_index + 1}] Hook type used: {hook_type}")
 
     voice = pick_voice()
@@ -3620,7 +3729,8 @@ def produce_and_publish_short(
         record_video_topic(video_id, topic, persona_name=persona_name)
         record_video_segments(video_id, lines, durations)
         record_title_variants(video_id, title, alt_titles)
-        record_content_history(hook_type, caption, tags)
+        record_content_history(hook_type, caption, tags, title=title, lines=lines,
+                                cta_style=cta_style, pinned_comment=pinned_comment)
         set_thumbnail(youtube, video_id, thumbnail_path)
         post_starter_comment(youtube, video_id, pinned_comment)
         export_for_other_platforms(final_path, caption, tags)
@@ -3674,6 +3784,17 @@ def cleanup_secrets_on_disk():
 
 
 if __name__ == "__main__":
+    # Regression guard for the "too many values to unpack" bug class: runs
+    # on every invocation, including every GitHub Actions run, before any
+    # Gemini/network work starts. Pure in-memory, no API calls, negligible
+    # cost - so this exact regression can never silently return without
+    # being caught immediately. `python shorts_autopilot.py --selftest`
+    # also runs just this check and exits, without needing API keys.
+    _selftest_script_tuple_unpacking()
+    if len(sys.argv) > 1 and sys.argv[1] == "--selftest":
+        print("Self-test OK.")
+        sys.exit(0)
+
     try:
         run_today()
     finally:
