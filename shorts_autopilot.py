@@ -1211,11 +1211,78 @@ def _tags_key(tags: list[str]) -> list[str]:
     return sorted(t.strip().lower() for t in tags if t and t.strip())
 
 
+_THUMBNAIL_STOPWORDS = {
+    "a", "an", "the", "is", "are", "was", "were", "to", "of", "in", "on",
+    "for", "and", "or", "but", "with", "this", "that", "it", "its", "your",
+    "you", "will", "would", "could", "can", "just", "really", "very", "be",
+}
+
+
+def make_thumbnail_text(title: str, hook_type: str | None = None, topic: str | None = None) -> str:
+    """Builds a short (~3-6 word), punchy, all-caps phrase for the
+    in-video thumbnail-friendly frame (create_thumbnail_friendly_intro())
+    and the exported JPEG thumbnail (generate_thumbnail()) - deliberately
+    NOT just the first few words of the full title, which is often too
+    long or too flat to work as a thumbnail. Leans on hook_type to lean
+    into whatever style the script itself already committed to (shock/
+    curiosity/number/etc.), and falls back to trimming the title down to
+    its most important words otherwise.
+
+    Pure local string logic - no network/Gemini call, so it's always
+    available even if something upstream partially failed, and it's safe
+    to call from a self-test with no network access.
+
+    Never exposes raw punctuation/markup/quotes that could make it look
+    like leaked internal data - those are stripped outright."""
+    source = (title or topic or "").strip()
+    if not source:
+        return "AI NEWS"
+
+    # Strip characters that would look like leaked formatting/markup/code
+    # rather than a real thumbnail phrase.
+    cleaned = re.sub(r"[\"'`{}\[\]<>_#*~|\\]", "", source)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    words = [w for w in cleaned.split(" ") if w]
+    if not words:
+        return "AI NEWS"
+
+    # Prefer the meaningful (non-stopword) words, but never drop below 3
+    # words just to cut stopwords - a too-sparse phrase reads worse than
+    # one with a small connector word left in.
+    significant = [w for w in words if w.lower().strip(".,!?:;") not in _THUMBNAIL_STOPWORDS]
+    chosen = significant if len(significant) >= 3 else words
+    chosen = chosen[:6]
+    if len(chosen) < 3:
+        chosen = words[:6]
+
+    phrase = " ".join(chosen).upper()
+    phrase = re.sub(r"[.,;:]+$", "", phrase).strip()
+
+    hook = (hook_type or "").lower()
+    if hook == "number":
+        # A number-style hook is pointless without the actual number - make
+        # sure it survives the word trim even if it would have been cut.
+        digit_words = [w for w in words if any(ch.isdigit() for ch in w)]
+        if digit_words and digit_words[0].upper() not in phrase:
+            rest = [w for w in chosen if w.upper() != digit_words[0].upper()][:5]
+            phrase = (digit_words[0] + " " + " ".join(rest)).upper().strip()
+    elif hook in ("shock", "curiosity") and len(phrase) <= 56 and not phrase.endswith(("?", "!")):
+        phrase += "?"
+
+    if not phrase:
+        phrase = "AI NEWS"
+    return phrase[:60]  # hard safety cap on overlay text length
+
+
 def derive_thumbnail_text(title: str) -> str:
     """Predicts the on-thumbnail text the same way generate_thumbnail()
     derives it from the title, so duplicate thumbnails can be caught at
-    topic-selection time, before any video is rendered."""
-    return " ".join(title.split()[:6]).upper().replace("'", "").replace(":", "")
+    topic-selection time, before any video is rendered. Thin shim around
+    make_thumbnail_text() (title-only, no hook_type/topic) kept for
+    backward compatibility with call sites that only have a title on
+    hand; produce_and_publish_short() computes the richer version directly
+    once hook_type is known and threads that exact string through instead."""
+    return make_thumbnail_text(title)
 
 
 def record_content_history(
@@ -1226,15 +1293,25 @@ def record_content_history(
     lines: list[str] | None = None,
     cta_style: str | None = None,
     pinned_comment: str | None = None,
+    thumbnail_text: str | None = None,
 ):
     """Updates history so future days (and later slots today) avoid
     repeating the same hook style, description, hashtag set, thumbnail
-    text, narration, CTA, or pinned comment."""
+    text, narration, CTA, or pinned comment.
+
+    thumbnail_text: pass the EXACT phrase actually burned into the video's
+    thumbnail-friendly intro frame (make_thumbnail_text()'s output) so
+    what's tracked for dedup matches what a viewer actually sees. Falls
+    back to re-deriving from title if not given, for backward
+    compatibility with older call sites."""
     hist = load_content_history()
     hist.setdefault("hooks", []).append(hook_type)
     hist.setdefault("descriptions", []).append(caption)
     hist.setdefault("hashtags", []).append(_tags_key(tags))
-    hist.setdefault("thumbnails", []).append(derive_thumbnail_text(title) if title else "")
+    if thumbnail_text is not None:
+        hist.setdefault("thumbnails", []).append(thumbnail_text)
+    else:
+        hist.setdefault("thumbnails", []).append(derive_thumbnail_text(title) if title else "")
     hist.setdefault("narrations", []).append(" ".join(lines) if lines else "")
     hist.setdefault("ctas", []).append(cta_style or "")
     hist.setdefault("pinned_comments", []).append(pinned_comment or "")
@@ -1271,12 +1348,17 @@ def script_looks_duplicated(
     pinned_comment: str,
     used_today: dict,
     content_history: dict,
+    thumbnail_text: str | None = None,
 ) -> bool:
     """True if this generated Short's title, hook, description, hashtags,
     thumbnail text, narration, CTA, or pinned comment duplicate either
     something already used earlier today, or something recently published
     (checked against the last DEDUP_HISTORY_WINDOW uploads), so the caller
-    can retry generation."""
+    can retry generation.
+
+    thumbnail_text: pass the exact make_thumbnail_text() phrase this
+    attempt would use, so the check lines up with what actually ends up
+    on-screen. Falls back to derive_thumbnail_text(title) if not given."""
     recent_titles = used_today["titles"] + [
         v.get("title", "") for v in _load_title_variants_cached().values()
     ][-DEDUP_HISTORY_WINDOW:]
@@ -1295,7 +1377,7 @@ def script_looks_duplicated(
     ):
         return True
 
-    thumb_text = derive_thumbnail_text(title)
+    thumb_text = thumbnail_text if thumbnail_text is not None else derive_thumbnail_text(title)
     recent_thumbs = used_today["thumbnails"] + content_history.get("thumbnails", [])[-DEDUP_HISTORY_WINDOW:]
     if thumb_text in used_today["thumbnails"] or is_topic_too_similar_to_recent(thumb_text, recent_thumbs):
         return True
@@ -1588,6 +1670,98 @@ def _selftest_script_tuple_unpacking() -> None:
         )
 
     log.info("Self-test passed: script-tuple unpacking is correct for 3/4/5-segment scripts.")
+
+
+def _selftest_thumbnail_text() -> None:
+    """Regression self-test for the thumbnail-friendly-frame feature.
+    Cheap, pure-Python, no network/ffmpeg/API calls - safe to run on every
+    startup alongside _selftest_script_tuple_unpacking(). Verifies:
+    - thumbnail text is never empty, even for a degenerate title
+    - thumbnail text stays within the intended ~6-word / 60-char limit
+    - thumbnail text never contains a newline or other control character
+    - thumbnail text never leaks raw punctuation/markup/quotes that would
+      look like leaked internal data (e.g. quotes, braces, brackets)
+    - duplicate thumbnail text is actually detected by the existing
+      content-history/used_today dedup plumbing
+    - the thumbnail-friendly intro's own configuration (duration, safe-box
+      coordinates) is sane and within the 0.8-1.5s spec range
+    """
+    sample_titles = [
+        "AI Will Take Every Single Job?",
+        "   ",  # degenerate: effectively empty after stripping
+        "5 Ways ChatGPT Is Changing Everything Forever Right Now",
+        "This \"AI\" {\"leaked\": \"json\"} <script>alert(1)</script>",
+    ]
+    for title in sample_titles:
+        for hook_type in ("shock", "curiosity", "number", "contrast", None):
+            text = make_thumbnail_text(title, hook_type, topic="AI")
+
+            assert text, f"make_thumbnail_text() returned empty text for title={title!r} hook={hook_type!r}"
+            assert len(text) <= 60, f"thumbnail text too long ({len(text)} chars): {text!r}"
+            word_count = len(text.split())
+            assert 1 <= word_count <= 7, (  # small slack over the 3-6 target for the optional trailing '?'
+                f"thumbnail text has {word_count} words (expected roughly 3-6): {text!r}"
+            )
+            assert "\n" not in text and "\r" not in text, f"thumbnail text contains a newline: {text!r}"
+            assert not any(ch in text for ch in ("\"", "'", "{", "}", "[", "]", "<", ">", "`", "\\")), (
+                f"thumbnail text leaked raw punctuation/markup: {text!r}"
+            )
+
+    # derive_thumbnail_text() (used wherever hook_type/topic aren't
+    # available) must stay consistent with make_thumbnail_text().
+    assert derive_thumbnail_text("AI Will Take Every Single Job?") == make_thumbnail_text("AI Will Take Every Single Job?")
+
+    # Duplicate detection: the same thumbnail_text used earlier today must
+    # be caught by script_looks_duplicated() via used_today, and a
+    # recently-published one must be caught via content_history - this is
+    # the "avoid duplicate thumbnail phrases using the existing
+    # content-history system" requirement.
+    fake_used_today = {
+        "titles": [], "hooks": [], "descriptions": [], "hashtag_sets": [],
+        "thumbnails": ["AI TAKING YOUR JOB?"], "narrations": [], "ctas": [], "pinned_comments": [],
+    }
+    fake_content_history = {"thumbnails": ["THE AI JOB MYTH"]}
+    dup_same_day = script_looks_duplicated(
+        "A different title", "curiosity", "different caption", ["AI"], ["some line"],
+        "different cta", "different pin", fake_used_today, fake_content_history,
+        thumbnail_text="AI TAKING YOUR JOB?",  # exact match against used_today
+    )
+    assert dup_same_day, "script_looks_duplicated() failed to catch a same-day duplicate thumbnail phrase"
+
+    dup_history = script_looks_duplicated(
+        "A different title", "curiosity", "different caption", ["AI"], ["some line"],
+        "different cta", "different pin", fake_used_today, fake_content_history,
+        thumbnail_text="THE AI JOB MYTH",  # exact match against content_history
+    )
+    assert dup_history, "script_looks_duplicated() failed to catch a recent-history duplicate thumbnail phrase"
+
+    not_dup = script_looks_duplicated(
+        "A totally different title about something else entirely", "curiosity",
+        "a totally different caption text", ["Tech"], ["a totally different narration line here"],
+        "a totally different cta", "a totally different pin",
+        fake_used_today, fake_content_history, thumbnail_text="A COMPLETELY UNRELATED PHRASE",
+    )
+    assert not not_dup, "script_looks_duplicated() false-flagged a genuinely distinct thumbnail phrase"
+
+    # Thumbnail-friendly intro configuration sanity - matches the spec's
+    # 0.8-1.5s target and keeps the safe-text box within the 1080x1920
+    # vertical frame, above where burned-in captions render.
+    assert 0.8 <= THUMBNAIL_INTRO_SECONDS <= 1.5, (
+        f"THUMBNAIL_INTRO_SECONDS={THUMBNAIL_INTRO_SECONDS} is outside the intended 0.8-1.5s range"
+    )
+    assert 0 <= THUMBNAIL_INTRO_BOX_TOP < THUMBNAIL_INTRO_BOX_BOTTOM <= 1920, (
+        "thumbnail intro safe-box coordinates are invalid for a 1080x1920 frame"
+    )
+    box_height = THUMBNAIL_INTRO_BOX_BOTTOM - THUMBNAIL_INTRO_BOX_TOP
+    assert box_height < 1920, "thumbnail intro box covers the entire screen - it must not"
+
+    # drawtext escaping must not crash / must neutralize special chars for
+    # both the JPEG export and the in-video overlay (shared helper).
+    escaped = _escape_drawtext("100% \"AI\" Jobs: Gone? \\path\\")
+    assert "'" not in escaped
+    assert "%%" in escaped
+
+    log.info("Self-test passed: thumbnail text generation, dedup, and intro config are correct.")
 
 
 def _write_script_and_queries_once(
@@ -2266,28 +2440,29 @@ def _find_font() -> str | None:
 THUMBNAIL_FONT = _find_font()
 
 
-def generate_thumbnail(video_path: str, title: str, workdir: str) -> str | None:
-    """Feature #6: grabs a frame ~1s in, overlays the video title in large
-    branded text, and saves it as a JPEG thumbnail. Returns the path, or
-    None if ffmpeg fails or no usable font was found (never blocks the upload)."""
+def generate_thumbnail(video_path: str, title: str, workdir: str, thumbnail_text: str | None = None) -> str | None:
+    """Feature #6: grabs a frame ~1s in, overlays a short branded phrase in
+    large text, and saves it as a JPEG thumbnail. Returns the path, or
+    None if ffmpeg fails or no usable font was found (never blocks the
+    upload). Still generated even for YouTube Shorts (where the custom
+    thumbnails.set API call is skipped, see set_thumbnail()'s call site in
+    produce_and_publish_short) because it's reused for cross-platform
+    exports (export_for_other_platforms()) where a real thumbnail image is
+    still useful.
+
+    thumbnail_text: pass the exact make_thumbnail_text() phrase already
+    computed for this Short (e.g. the same one burned into the in-video
+    thumbnail-friendly intro frame) so the exported JPEG and the video's
+    own hero frame show the same wording. Falls back to a naive trim of
+    the title if not given, for backward compatibility."""
     if not THUMBNAIL_FONT:
         log.warning("Skipping thumbnail text overlay: no font available on this system.")
         return None
     thumb_path = os.path.join(workdir, "thumbnail.jpg")
     # Keep it short and punchy on the thumbnail - a full 60-char title is
-    # too much text for a small square; use the first few impactful words.
-    short_text = " ".join(title.split()[:6]).upper().replace("'", "").replace(":", "")
-    # Escape characters ffmpeg's drawtext treats specially. Order matters:
-    # '%' must be doubled first (drawtext expands '%{...}' expressions -
-    # e.g. %{metadata\:...} - inside its text, so an unescaped '%' in an
-    # AI-generated title could otherwise inject one), then backslash/colon/
-    # quote as before.
-    safe_text = (
-        short_text.replace("%", "%%")
-        .replace("\\", "\\\\")
-        .replace(":", "\\:")
-        .replace("'", "")
-    )
+    # too much text for a small square; use a short derived phrase instead.
+    short_text = thumbnail_text if thumbnail_text is not None else make_thumbnail_text(title)
+    safe_text = _escape_drawtext(short_text)
     # fontfile path also needs its own escaping for drawtext's mini-syntax
     # (colons and backslashes are special there too - matters on Windows
     # paths like C:\Windows\Fonts\...).
@@ -2308,7 +2483,129 @@ def generate_thumbnail(video_path: str, title: str, workdir: str) -> str | None:
         return None
 
 
+def _escape_drawtext(text: str) -> str:
+    """Escapes characters ffmpeg's drawtext filter treats specially. Order
+    matters: '%' must be doubled first (drawtext expands '%{...}'
+    expressions - e.g. %{metadata\\:...} - inside its text, so an
+    unescaped '%' in AI-generated text could otherwise inject one), then
+    backslash/colon/quote. Shared by generate_thumbnail() and
+    create_thumbnail_friendly_intro() so both overlays are escaped
+    identically."""
+    return (
+        text.replace("%", "%%")
+        .replace("\\", "\\\\")
+        .replace(":", "\\:")
+        .replace("'", "")
+    )
+
+
+# --- Thumbnail-friendly in-video intro frame --------------------------------
+# YouTube's custom thumbnails.set API requires a verified/eligible channel;
+# on a fresh or unverified channel it returns 403 Forbidden - and even where
+# it IS available, YouTube Shorts largely ignores a custom thumbnails.set
+# image in favor of auto-picking a frame from near the start of the video
+# itself. Rather than depend on an API call that can be forbidden and,
+# separately, doesn't reliably control what Shorts actually shows, this
+# embeds a strong, purpose-built "hero frame" directly INSIDE the uploaded
+# MP4's first ~1 second - so whatever frame YouTube's Shorts UI grabs near
+# the start is already a good one.
+THUMBNAIL_INTRO_SECONDS = 1.2  # within the ~0.8-1.5s target from spec
+THUMBNAIL_INTRO_BOX_TOP = 760    # safe central band, not full-screen -
+THUMBNAIL_INTRO_BOX_BOTTOM = 1160  # sits above where burned-in captions render (bottom-anchored, MarginV=140)
+
+
+def create_thumbnail_friendly_intro(video_path: str, thumbnail_text: str, workdir: str) -> str | None:
+    """Builds a short (~1.2s) branded 'hero frame' clip from an actual
+    frame of THIS Short's own footage (not a synthetic slide), with
+    thumbnail_text overlaid in a safe central band over a dark
+    translucent box, and prepends it to video_path via a stream-copy
+    concat (same technique apply_branding() already uses for
+    BRAND_INTRO_CLIP) - so the thumbnail-friendly frame becomes part of
+    the actual uploaded MP4 rather than a separate, never-uploaded image.
+
+    Returns the path to the new video (intro + original), or None if
+    anything failed - this must always be treated as non-fatal by the
+    caller, which should fall back to uploading the original video_path
+    unchanged.
+    """
+    if not THUMBNAIL_FONT:
+        log.warning("Skipping thumbnail-friendly intro: no font available on this system.")
+        return None
+    if not thumbnail_text:
+        log.warning("Skipping thumbnail-friendly intro: no thumbnail text available.")
+        return None
+
+    frame_path = os.path.join(workdir, "thumb_intro_frame.jpg")
+    intro_clip = os.path.join(workdir, "thumb_intro_clip.mp4")
+    list_file = os.path.join(workdir, "thumb_intro_concat_list.txt")
+    out_path = os.path.join(workdir, "with_thumb_intro.mp4")
+
+    safe_text = _escape_drawtext(thumbnail_text)
+    safe_font = THUMBNAIL_FONT.replace("\\", "/").replace(":", "\\:")
+
+    try:
+        # 1) Grab an actual frame from THIS video's own footage (~1s in,
+        #    same spot generate_thumbnail() uses) - real background
+        #    footage, not a synthetic slide - and make sure it's the
+        #    right vertical composition even if the source frame isn't.
+        subprocess.run(
+            [FFMPEG_BIN, "-y", "-v", "error", "-ss", "1", "-i", video_path,
+             "-frames:v", "1",
+             "-vf", "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920",
+             frame_path],
+            check=True, capture_output=True, timeout=SUBPROCESS_TIMEOUT_SECONDS,
+        )
+
+        # 2) Hold that frame for ~1.2s with the thumbnail phrase overlaid
+        #    on a dark translucent band across a safe central area (not
+        #    full-screen - "Do NOT cover the entire screen with text"),
+        #    fading out right at the end so it transitions naturally into
+        #    the real video rather than hard-cutting.
+        box_h = THUMBNAIL_INTRO_BOX_BOTTOM - THUMBNAIL_INTRO_BOX_TOP
+        fade_start = max(0.1, THUMBNAIL_INTRO_SECONDS - 0.25)
+        video_filter = (
+            f"drawbox=x=0:y={THUMBNAIL_INTRO_BOX_TOP}:w=1080:h={box_h}:color=black@0.55:t=fill,"
+            f"drawtext=text='{safe_text}':fontfile='{safe_font}':"
+            f"fontsize=84:fontcolor=white:borderw=8:bordercolor=black:"
+            f"x=(w-text_w)/2:y=(h-text_h)/2:line_spacing=14,"
+            f"fade=t=out:st={fade_start}:d=0.25"
+        )
+        subprocess.run(
+            [FFMPEG_BIN, "-y", "-v", "error",
+             "-loop", "1", "-t", str(THUMBNAIL_INTRO_SECONDS), "-i", frame_path,
+             "-f", "lavfi", "-t", str(THUMBNAIL_INTRO_SECONDS), "-i", "anullsrc=r=44100:cl=stereo",
+             "-vf", video_filter,
+             "-r", "30", "-c:v", "mpeg4", "-q:v", "3",
+             "-c:a", "aac", "-ar", "44100", "-shortest", "-threads", "0",
+             intro_clip],
+            check=True, capture_output=True, timeout=SUBPROCESS_TIMEOUT_SECONDS,
+        )
+
+        # 3) Stream-copy concat - no re-encode of the main video, so
+        #    narration/subtitle sync inside it is completely untouched.
+        with open(list_file, "w") as f:
+            f.write(f"file '{os.path.abspath(intro_clip)}'\nfile '{os.path.abspath(video_path)}'\n")
+        subprocess.run(
+            [FFMPEG_BIN, "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", list_file,
+             "-c", "copy", out_path],
+            check=True, capture_output=True, timeout=SUBPROCESS_TIMEOUT_SECONDS,
+        )
+        return out_path
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
+        log.warning(f"Thumbnail-friendly intro creation failed (non-fatal, uploading without it): "
+                    f"{_proc_error_text(e, 300)}")
+        return None
+    finally:
+        # Cleanup: these are pure intermediates - frame_path/intro_clip/
+        # list_file are never what gets uploaded (out_path, or the
+        # original video_path on failure, is) - never leave them behind.
+        for p in (frame_path, intro_clip, list_file):
+            if os.path.exists(p):
+                os.remove(p)
+
+
 TRANSITION_SECONDS = 0.4
+
 
 
 def _concat_segments_crossfade(seg_paths: list[str], durations: list[float], out_path: str):
@@ -3474,7 +3771,9 @@ def _run_today_body():
             used_today["hooks"].append(slot.get("hook_type", ""))
             used_today["descriptions"].append(slot.get("caption", ""))
             used_today["hashtag_sets"].append(_tags_key(slot.get("tags", [])))
-            used_today["thumbnails"].append(derive_thumbnail_text(slot.get("title", "")))
+            used_today["thumbnails"].append(
+                slot.get("thumbnail_text") or derive_thumbnail_text(slot.get("title", ""))
+            )
             used_today["narrations"].append(" ".join(slot.get("lines", [])))
             used_today["ctas"].append(slot.get("cta_style", ""))
             used_today["pinned_comments"].append(slot.get("pinned_comment", ""))
@@ -3577,6 +3876,7 @@ def produce_and_publish_short(
             _safe_rmtree(workdir)
 
     title = alt_titles = tags = lines = queries = hook_type = caption = pinned_comment = cta_style = None
+    thumbnail_text = None
     num_segments = None
 
     # Quota-friendly retry: if a script was already generated and accepted
@@ -3589,6 +3889,7 @@ def produce_and_publish_short(
         num_segments, script = cached
         (title, alt_titles, tags, lines, queries,
          hook_type, caption, pinned_comment, cta_style) = _unpack_script_tuple(script)
+        thumbnail_text = make_thumbnail_text(title, hook_type, topic)
         log.info(f"[Short {slot_index + 1}] Reusing cached script for this topic "
                  f"(avoids regenerating after a previous retry).")
     else:
@@ -3614,11 +3915,17 @@ def produce_and_publish_short(
                 fail(f"Script generation failed: {e}")
                 return None
 
+            # Build this attempt's thumbnail phrase now, so the duplicate
+            # check below verifies the exact wording that would actually
+            # end up on-screen, not a generic proxy.
+            thumbnail_text = make_thumbnail_text(title, hook_type, topic)
+
             # Prevent duplicate topics/titles/hooks/descriptions/hashtags/
-            # narration/CTA/pinned-comments: both against earlier Shorts
-            # published today and against recent history.
+            # thumbnails/narration/CTA/pinned-comments: both against
+            # earlier Shorts published today and against recent history.
             if not script_looks_duplicated(
-                title, hook_type, caption, tags, lines, cta_style, pinned_comment, used_today, content_history
+                title, hook_type, caption, tags, lines, cta_style, pinned_comment,
+                used_today, content_history, thumbnail_text=thumbnail_text,
             ):
                 break
             log.warning(
@@ -3639,7 +3946,7 @@ def produce_and_publish_short(
     used_today["hooks"].append(hook_type)
     used_today["descriptions"].append(caption)
     used_today["hashtag_sets"].append(_tags_key(tags))
-    used_today["thumbnails"].append(derive_thumbnail_text(title))
+    used_today["thumbnails"].append(thumbnail_text)
     used_today["narrations"].append(" ".join(lines))
     used_today["ctas"].append(cta_style)
     used_today["pinned_comments"].append(pinned_comment)
@@ -3650,7 +3957,9 @@ def produce_and_publish_short(
     slot["lines"] = lines
     slot["cta_style"] = cta_style
     slot["pinned_comment"] = pinned_comment
+    slot["thumbnail_text"] = thumbnail_text
     log.info(f"[Short {slot_index + 1}] Hook type used: {hook_type}")
+    log.info(f"[Short {slot_index + 1}] Thumbnail text: {thumbnail_text}")
 
     voice = pick_voice()
     log.info(f"[Short {slot_index + 1}] Using voice: {voice}")
@@ -3702,14 +4011,41 @@ def produce_and_publish_short(
     if final_path != pre_branding_path and os.path.exists(pre_branding_path):
         os.remove(pre_branding_path)  # superseded by the branded output
 
-    expected_duration = sum(durations) - TRANSITION_SECONDS * (len(durations) - 1)
+    # Thumbnail-friendly intro: embeds a strong ~1.2s branded "hero frame"
+    # (built from this Short's own footage) as the literal first thing in
+    # the uploaded MP4, so YouTube's Shorts UI - which auto-picks a frame
+    # near the very start rather than reliably honoring a custom
+    # thumbnails.set image - has something strong to land on. Always
+    # non-fatal: any failure here just uploads the video without it.
+    pre_thumb_intro_path = final_path
+    with_thumb_intro = None
+    try:
+        with_thumb_intro = create_thumbnail_friendly_intro(final_path, thumbnail_text, workdir)
+        if with_thumb_intro and os.path.exists(with_thumb_intro):
+            final_path = with_thumb_intro
+            if final_path != pre_thumb_intro_path and os.path.exists(pre_thumb_intro_path):
+                os.remove(pre_thumb_intro_path)  # superseded by the version with the intro frame
+        else:
+            log.warning(f"[Short {slot_index + 1}] Thumbnail-friendly intro not created - "
+                        f"uploading without it (non-fatal).")
+    except Exception as e:
+        log.warning(f"[Short {slot_index + 1}] Thumbnail-friendly intro creation raised an "
+                    f"unexpected error (non-fatal, uploading without it): {e}")
+
+    expected_duration = (
+        sum(durations) - TRANSITION_SECONDS * (len(durations) - 1)
+        + (THUMBNAIL_INTRO_SECONDS if final_path == with_thumb_intro else 0)
+    )
     ok, reason = quality_check(final_path, ass_path, expected_duration)
     if not ok:
         fail(f"Quality check failed, skipping upload: {reason}")
         return None
 
-    # Feature #6: text-on-frame thumbnail
-    thumbnail_path = generate_thumbnail(final_path, title, workdir)
+    # Feature #6: text-on-frame JPEG thumbnail - kept for cross-platform
+    # exports (export_for_other_platforms()); the same thumbnail_text
+    # feeding the in-video intro frame above is reused here too, so both
+    # outputs show identical wording.
+    thumbnail_path = generate_thumbnail(final_path, title, workdir, thumbnail_text=thumbnail_text)
 
     if not youtube:
         try:
@@ -3730,8 +4066,17 @@ def produce_and_publish_short(
         record_video_segments(video_id, lines, durations)
         record_title_variants(video_id, title, alt_titles)
         record_content_history(hook_type, caption, tags, title=title, lines=lines,
-                                cta_style=cta_style, pinned_comment=pinned_comment)
-        set_thumbnail(youtube, video_id, thumbnail_path)
+                                cta_style=cta_style, pinned_comment=pinned_comment,
+                                thumbnail_text=thumbnail_text)
+        # YouTube Shorts: the thumbnails.set API requires a verified/
+        # eligible channel and commonly returns 403 Forbidden - and even
+        # where available, Shorts largely ignores it in favor of a frame
+        # auto-picked from near the start of the video. That frame is now
+        # the thumbnail-friendly intro embedded above, so the custom-
+        # thumbnail API call is skipped entirely for Shorts instead of
+        # spending a call on something that would just 403.
+        log.info(f"[Short {slot_index + 1}] Custom thumbnail API skipped for YouTube Short; "
+                 f"thumbnail-friendly frame is embedded in the video.")
         post_starter_comment(youtube, video_id, pinned_comment)
         export_for_other_platforms(final_path, caption, tags)
         try:
@@ -3784,13 +4129,14 @@ def cleanup_secrets_on_disk():
 
 
 if __name__ == "__main__":
-    # Regression guard for the "too many values to unpack" bug class: runs
-    # on every invocation, including every GitHub Actions run, before any
-    # Gemini/network work starts. Pure in-memory, no API calls, negligible
-    # cost - so this exact regression can never silently return without
-    # being caught immediately. `python shorts_autopilot.py --selftest`
-    # also runs just this check and exits, without needing API keys.
+    # Regression guards: run on every invocation, including every GitHub
+    # Actions run, before any Gemini/network work starts. Pure in-memory,
+    # no API/network calls, negligible cost - so these exact regressions
+    # can never silently return without being caught immediately.
+    # `python shorts_autopilot.py --selftest` runs just these checks and
+    # exits, without needing API keys or network access.
     _selftest_script_tuple_unpacking()
+    _selftest_thumbnail_text()
     if len(sys.argv) > 1 and sys.argv[1] == "--selftest":
         print("Self-test OK.")
         sys.exit(0)
