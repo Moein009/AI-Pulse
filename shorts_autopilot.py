@@ -62,6 +62,7 @@ import asyncio
 import random
 import shutil
 import logging
+import tempfile
 import subprocess
 import traceback
 from datetime import date, timedelta
@@ -1220,7 +1221,7 @@ _THUMBNAIL_STOPWORDS = {
 
 def make_thumbnail_text(title: str, hook_type: str | None = None, topic: str | None = None) -> str:
     """Builds a short (~3-6 word), punchy, all-caps phrase for the
-    in-video thumbnail-friendly frame (create_thumbnail_friendly_intro())
+    in-video thumbnail-friendly frame (apply_thumbnail_friendly_overlay())
     and the exported JPEG thumbnail (generate_thumbnail()) - deliberately
     NOT just the first few words of the full title, which is often too
     long or too flat to work as a thumbnail. Leans on hook_type to lean
@@ -1762,6 +1763,113 @@ def _selftest_thumbnail_text() -> None:
     assert "%%" in escaped
 
     log.info("Self-test passed: thumbnail text generation, dedup, and intro config are correct.")
+
+
+def _selftest_video_integrity() -> None:
+    """Regression self-test for the video-render/MP4 integrity pipeline
+    (quality_check() and apply_thumbnail_friendly_overlay()). Uses real
+    ffmpeg/ffprobe to synthesize tiny sample files locally - no network
+    access, no Gemini/Pixabay/YouTube calls, nothing ever published or
+    uploaded - so it's safe to run on every startup alongside the other
+    self-tests.
+
+    This is the test that would have caught the original corruption bug:
+    it actually renders a real overlay through apply_thumbnail_friendly_
+    overlay() and verifies the result plays back correctly with no
+    duration drift, in addition to exercising quality_check()'s individual
+    rejection cases (missing file, corrupted container, undersized file,
+    video with no video stream).
+
+    If ffmpeg/ffprobe aren't available on this system at all, the test is
+    skipped with a warning rather than blocking startup - the same
+    graceful-degradation approach the rest of the file already uses for a
+    missing font/ffmpeg binary.
+    """
+    if not FFMPEG_BIN or not FFPROBE_BIN:
+        log.warning("Skipping video-integrity self-test: ffmpeg/ffprobe not found on this system.")
+        return
+
+    tmp_dir = tempfile.mkdtemp(prefix="shorts_selftest_")
+    try:
+        valid_path = os.path.join(tmp_dir, "valid_sample.mp4")
+        fake_ass_path = os.path.join(tmp_dir, "fake_subs.ass")
+        with open(fake_ass_path, "w", encoding="utf-8") as f:
+            f.write("[Script Info]\n" + ("; padding to be non-empty\n" * 5))
+
+        sample_seconds = 6.0
+        # A real, structurally valid 1080x1920/30fps/AAC sample clip -
+        # exactly the format the real pipeline always renders.
+        subprocess.run(
+            [FFMPEG_BIN, "-y", "-v", "error",
+             "-f", "lavfi", "-i", f"color=c=blue:s=1080x1920:r=30:d={sample_seconds}",
+             "-f", "lavfi", "-i", f"sine=frequency=440:duration={sample_seconds}",
+             "-c:v", "mpeg4", "-q:v", "5", "-c:a", "aac", "-ar", "44100",
+             "-shortest", valid_path],
+            check=True, capture_output=True, timeout=SUBPROCESS_TIMEOUT_SECONDS,
+        )
+
+        # --- Case 1: a genuinely valid MP4 passes -----------------------
+        ok, reason = quality_check(valid_path, fake_ass_path, expected_duration=sample_seconds)
+        assert ok, f"quality_check() rejected a genuinely valid sample video: {reason}"
+
+        # --- Case 2: a nonexistent file fails ----------------------------
+        ok, _ = quality_check(os.path.join(tmp_dir, "does_not_exist.mp4"), fake_ass_path, sample_seconds)
+        assert not ok, "quality_check() accepted a nonexistent file"
+
+        # --- Case 3: a corrupted/truncated MP4 fails ---------------------
+        # Cutting a valid file off partway through destroys the trailing
+        # moov atom (ffmpeg's default mp4 muxer layout), which is exactly
+        # the class of corruption an unsafe stream-copy concat could
+        # produce - ffprobe/decode should reject it.
+        corrupted_path = os.path.join(tmp_dir, "corrupted_sample.mp4")
+        with open(valid_path, "rb") as f:
+            valid_bytes = f.read()
+        with open(corrupted_path, "wb") as f:
+            f.write(valid_bytes[: max(MIN_FINAL_VIDEO_BYTES + 1000, len(valid_bytes) // 2)])
+        ok, reason = quality_check(corrupted_path, fake_ass_path, sample_seconds)
+        assert not ok, "quality_check() accepted a truncated/corrupted MP4"
+
+        # --- Case 4: an undersized/invalid output fails ------------------
+        tiny_path = os.path.join(tmp_dir, "tiny_sample.mp4")
+        with open(tiny_path, "wb") as f:
+            f.write(valid_bytes[:500])
+        ok, reason = quality_check(tiny_path, fake_ass_path, sample_seconds)
+        assert not ok, "quality_check() accepted a suspiciously tiny/invalid file"
+
+        # --- Case 5: a video with no usable video stream fails -----------
+        audio_only_path = os.path.join(tmp_dir, "audio_only_sample.mp4")
+        subprocess.run(
+            [FFMPEG_BIN, "-y", "-v", "error",
+             "-f", "lavfi", "-i", f"sine=frequency=440:duration={sample_seconds}",
+             "-vn", "-c:a", "aac", audio_only_path],
+            check=True, capture_output=True, timeout=SUBPROCESS_TIMEOUT_SECONDS,
+        )
+        ok, reason = quality_check(audio_only_path, fake_ass_path, sample_seconds)
+        assert not ok, "quality_check() accepted a file with no video stream"
+
+        # --- Real, local, non-uploading render of the thumbnail overlay -
+        # This is the actual regression test for the corruption bug: run
+        # the real overlay function on a real sample video and verify the
+        # result is valid AND that duration was not altered.
+        if THUMBNAIL_FONT:
+            overlaid_path = apply_thumbnail_friendly_overlay(valid_path, "SELF TEST OVERLAY", tmp_dir)
+            assert overlaid_path and os.path.exists(overlaid_path), (
+                "apply_thumbnail_friendly_overlay() produced no output for a valid input video"
+            )
+            ok, reason = quality_check(overlaid_path, fake_ass_path, expected_duration=sample_seconds)
+            assert ok, f"apply_thumbnail_friendly_overlay()'s output failed quality_check(): {reason}"
+            overlaid_duration = get_duration(overlaid_path)
+            assert abs(overlaid_duration - sample_seconds) < 0.5, (
+                f"Thumbnail overlay changed the video duration: {sample_seconds}s -> {overlaid_duration}s "
+                f"(expected them to match, since the overlay only draws pixels, it never adds/removes frames)"
+            )
+        else:
+            log.warning("Skipping the overlay-render part of the video-integrity self-test: no font available.")
+
+        log.info("Self-test passed: video-render/MP4 integrity checks are correct "
+                 "(quality_check rejections + a real, local, non-uploading overlay render).")
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 def _write_script_and_queries_once(
@@ -2489,7 +2597,7 @@ def _escape_drawtext(text: str) -> str:
     expressions - e.g. %{metadata\\:...} - inside its text, so an
     unescaped '%' in AI-generated text could otherwise inject one), then
     backslash/colon/quote. Shared by generate_thumbnail() and
-    create_thumbnail_friendly_intro() so both overlays are escaped
+    apply_thumbnail_friendly_overlay() so both overlays are escaped
     identically."""
     return (
         text.replace("%", "%%")
@@ -2499,109 +2607,103 @@ def _escape_drawtext(text: str) -> str:
     )
 
 
-# --- Thumbnail-friendly in-video intro frame --------------------------------
+# --- Thumbnail-friendly frame burned into the video itself ------------------
 # YouTube's custom thumbnails.set API requires a verified/eligible channel;
 # on a fresh or unverified channel it returns 403 Forbidden - and even where
 # it IS available, YouTube Shorts largely ignores a custom thumbnails.set
 # image in favor of auto-picking a frame from near the start of the video
 # itself. Rather than depend on an API call that can be forbidden and,
 # separately, doesn't reliably control what Shorts actually shows, this
-# embeds a strong, purpose-built "hero frame" directly INSIDE the uploaded
-# MP4's first ~1 second - so whatever frame YouTube's Shorts UI grabs near
-# the start is already a good one.
+# overlays a strong, purpose-built "hero" text treatment directly onto the
+# ALREADY-RENDERED final video's own first ~1 second - so whatever frame
+# YouTube's Shorts UI grabs near the start is already a good one.
+#
+# This used to work by building a SEPARATE ~1.2s clip from a still frame and
+# prepending it with `ffmpeg -f concat -c copy`. That is unsafe: stream-copy
+# concat only produces a valid file when both inputs share identical
+# timestamps/time base/GOP structure/container parameters, and a freshly
+# encoded still-frame clip is not guaranteed to match the main rendered
+# video on any of that - a mismatch can silently produce a corrupted or
+# unplayable output, which is exactly what was happening. The fix below
+# never creates a second clip and never concatenates anything: it re-encodes
+# the existing final video exactly once with a drawbox+drawtext filter that
+# only draws during `enable='between(t,0,THUMBNAIL_INTRO_SECONDS)'`, so
+# there is only ever one continuous video stream, one timeline, one GOP
+# structure - nothing that can desync or corrupt.
 THUMBNAIL_INTRO_SECONDS = 1.2  # within the ~0.8-1.5s target from spec
 THUMBNAIL_INTRO_BOX_TOP = 760    # safe central band, not full-screen -
 THUMBNAIL_INTRO_BOX_BOTTOM = 1160  # sits above where burned-in captions render (bottom-anchored, MarginV=140)
 
 
-def create_thumbnail_friendly_intro(video_path: str, thumbnail_text: str, workdir: str) -> str | None:
-    """Builds a short (~1.2s) branded 'hero frame' clip from an actual
-    frame of THIS Short's own footage (not a synthetic slide), with
-    thumbnail_text overlaid in a safe central band over a dark
-    translucent box, and prepends it to video_path via a stream-copy
-    concat (same technique apply_branding() already uses for
-    BRAND_INTRO_CLIP) - so the thumbnail-friendly frame becomes part of
-    the actual uploaded MP4 rather than a separate, never-uploaded image.
+def apply_thumbnail_friendly_overlay(video_path: str, thumbnail_text: str, workdir: str) -> str | None:
+    """Re-encodes the ALREADY-FINISHED final video exactly once, burning a
+    thumbnail-friendly text overlay onto its own first ~1.2 seconds
+    (enable='between(t,0,THUMBNAIL_INTRO_SECONDS)') instead of building and
+    prepending a separately-encoded clip. This changes ONLY pixels within
+    the existing timeline:
+    - total duration is unchanged (no frames added or removed);
+    - narration/subtitle timing is unchanged (subtitles are already burned
+      into these exact same frames from an earlier pipeline stage; this
+      just draws more pixels on top of the first ~1.2s of them);
+    - audio is untouched - copied through, never re-encoded.
 
-    Returns the path to the new video (intro + original), or None if
-    anything failed - this must always be treated as non-fatal by the
-    caller, which should fall back to uploading the original video_path
-    unchanged.
+    Output is explicitly normalized to 1080x1920, 30fps CFR, yuv420p, with
+    +faststart, regardless of what the input already was, so this step
+    also re-affirms the exact format YouTube Shorts expects.
+
+    Returns the path to the new (re-encoded) video, or None if anything
+    failed - callers MUST treat this as non-fatal and fall back to
+    uploading the original, already-valid video_path unchanged; a failure
+    here must never surface as a failed Short.
     """
     if not THUMBNAIL_FONT:
-        log.warning("Skipping thumbnail-friendly intro: no font available on this system.")
+        log.warning("Skipping thumbnail-friendly overlay: no font available on this system.")
         return None
     if not thumbnail_text:
-        log.warning("Skipping thumbnail-friendly intro: no thumbnail text available.")
+        log.warning("Skipping thumbnail-friendly overlay: no thumbnail text available.")
         return None
 
-    frame_path = os.path.join(workdir, "thumb_intro_frame.jpg")
-    intro_clip = os.path.join(workdir, "thumb_intro_clip.mp4")
-    list_file = os.path.join(workdir, "thumb_intro_concat_list.txt")
-    out_path = os.path.join(workdir, "with_thumb_intro.mp4")
-
+    out_path = os.path.join(workdir, "with_thumb_overlay.mp4")
     safe_text = _escape_drawtext(thumbnail_text)
     safe_font = THUMBNAIL_FONT.replace("\\", "/").replace(":", "\\:")
 
+    box_h = THUMBNAIL_INTRO_BOX_BOTTOM - THUMBNAIL_INTRO_BOX_TOP
+    enable_expr = f"between(t,0,{THUMBNAIL_INTRO_SECONDS})"
+    # Text/box only render while `enable_expr` is true - a plain cutoff at
+    # the boundary rather than a cross-fade, since there is no second clip
+    # to blend into; the video underneath is continuous throughout, so the
+    # overlay disappearing at the boundary is not visually jarring.
+    video_filter = (
+        f"drawbox=x=0:y={THUMBNAIL_INTRO_BOX_TOP}:w=1080:h={box_h}:"
+        f"color=black@0.55:t=fill:enable='{enable_expr}',"
+        f"drawtext=text='{safe_text}':fontfile='{safe_font}':"
+        f"fontsize=84:fontcolor=white:borderw=8:bordercolor=black:"
+        f"x=(w-text_w)/2:y=(h-text_h)/2:line_spacing=14:enable='{enable_expr}'"
+    )
+
     try:
-        # 1) Grab an actual frame from THIS video's own footage (~1s in,
-        #    same spot generate_thumbnail() uses) - real background
-        #    footage, not a synthetic slide - and make sure it's the
-        #    right vertical composition even if the source frame isn't.
         subprocess.run(
-            [FFMPEG_BIN, "-y", "-v", "error", "-ss", "1", "-i", video_path,
-             "-frames:v", "1",
-             "-vf", "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920",
-             frame_path],
-            check=True, capture_output=True, timeout=SUBPROCESS_TIMEOUT_SECONDS,
-        )
-
-        # 2) Hold that frame for ~1.2s with the thumbnail phrase overlaid
-        #    on a dark translucent band across a safe central area (not
-        #    full-screen - "Do NOT cover the entire screen with text"),
-        #    fading out right at the end so it transitions naturally into
-        #    the real video rather than hard-cutting.
-        box_h = THUMBNAIL_INTRO_BOX_BOTTOM - THUMBNAIL_INTRO_BOX_TOP
-        fade_start = max(0.1, THUMBNAIL_INTRO_SECONDS - 0.25)
-        video_filter = (
-            f"drawbox=x=0:y={THUMBNAIL_INTRO_BOX_TOP}:w=1080:h={box_h}:color=black@0.55:t=fill,"
-            f"drawtext=text='{safe_text}':fontfile='{safe_font}':"
-            f"fontsize=84:fontcolor=white:borderw=8:bordercolor=black:"
-            f"x=(w-text_w)/2:y=(h-text_h)/2:line_spacing=14,"
-            f"fade=t=out:st={fade_start}:d=0.25"
-        )
-        subprocess.run(
-            [FFMPEG_BIN, "-y", "-v", "error",
-             "-loop", "1", "-t", str(THUMBNAIL_INTRO_SECONDS), "-i", frame_path,
-             "-f", "lavfi", "-t", str(THUMBNAIL_INTRO_SECONDS), "-i", "anullsrc=r=44100:cl=stereo",
-             "-vf", video_filter,
-             "-r", "30", "-c:v", "mpeg4", "-q:v", "3",
-             "-c:a", "aac", "-ar", "44100", "-shortest", "-threads", "0",
-             intro_clip],
-            check=True, capture_output=True, timeout=SUBPROCESS_TIMEOUT_SECONDS,
-        )
-
-        # 3) Stream-copy concat - no re-encode of the main video, so
-        #    narration/subtitle sync inside it is completely untouched.
-        with open(list_file, "w") as f:
-            f.write(f"file '{os.path.abspath(intro_clip)}'\nfile '{os.path.abspath(video_path)}'\n")
-        subprocess.run(
-            [FFMPEG_BIN, "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", list_file,
-             "-c", "copy", out_path],
+            [FFMPEG_BIN, "-y", "-v", "error", "-i", video_path,
+             "-vf", f"{video_filter},scale=1080:1920,fps=30,format=yuv420p",
+             "-c:v", "mpeg4", "-q:v", "3",
+             "-c:a", "copy",
+             "-movflags", "+faststart",
+             "-threads", "0",
+             out_path],
             check=True, capture_output=True, timeout=SUBPROCESS_TIMEOUT_SECONDS,
         )
         return out_path
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
-        log.warning(f"Thumbnail-friendly intro creation failed (non-fatal, uploading without it): "
+        log.warning(f"Thumbnail-friendly overlay failed (non-fatal, uploading without it): "
                     f"{_proc_error_text(e, 300)}")
         return None
     finally:
-        # Cleanup: these are pure intermediates - frame_path/intro_clip/
-        # list_file are never what gets uploaded (out_path, or the
-        # original video_path on failure, is) - never leave them behind.
-        for p in (frame_path, intro_clip, list_file):
-            if os.path.exists(p):
-                os.remove(p)
+        # Cleanup: out_path is the only artifact this function creates
+        # besides the (unmodified) input - if we're in the failure branch,
+        # any partial output must not be mistaken for a valid file.
+        if not os.path.exists(out_path) or os.path.getsize(out_path) == 0:
+            if os.path.exists(out_path):
+                os.remove(out_path)
 
 
 TRANSITION_SECONDS = 0.4
@@ -2873,40 +2975,147 @@ def mix_background_music(video_path: str, out_path: str) -> bool:
         return False
 
 
+EXPECTED_VIDEO_WIDTH = 1080
+EXPECTED_VIDEO_HEIGHT = 1920
+EXPECTED_FPS = 30.0
+FPS_TOLERANCE = 2.0  # "approximately 30fps"
+
+
+def _ffprobe_streams(video_path: str) -> list[dict]:
+    """Returns ffprobe's per-stream metadata (codec_type, codec_name,
+    width, height, r_frame_rate, nb_frames where available) as a list of
+    dicts, via a single JSON-format ffprobe call. Raises on any ffprobe
+    failure or unparsable output - callers treat that as 'reject the
+    file': a container ffprobe itself can't even read is not safe to
+    upload."""
+    out = subprocess.run(
+        [FFPROBE_BIN, "-v", "error", "-print_format", "json", "-show_streams", video_path],
+        capture_output=True, text=True, check=True, timeout=SUBPROCESS_TIMEOUT_SECONDS,
+    )
+    data = json.loads(out.stdout or "{}")
+    return data.get("streams", [])
+
+
+def _ffmpeg_full_decode_check(video_path: str) -> tuple[bool, str]:
+    """Actually decodes every frame of video_path (not just metadata) by
+    running it through ffmpeg to a null output. Metadata inspection
+    (ffprobe) alone can't catch a container that LOOKS structurally valid
+    but has corrupted frame payloads inside - exactly the kind of failure
+    an unsafe stream-copy concat could produce. This is the real
+    'can this actually be played start-to-finish' test, and is what makes
+    quality_check() catch corruption that pure metadata checks would miss."""
+    try:
+        result = subprocess.run(
+            [FFMPEG_BIN, "-v", "error", "-i", video_path, "-f", "null", "-"],
+            capture_output=True, timeout=SUBPROCESS_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired:
+        return False, "Full-decode test timed out."
+    stderr_text = (result.stderr or b"").decode(errors="ignore").strip()
+    if result.returncode != 0:
+        return False, f"Full-decode test failed (exit {result.returncode}): {stderr_text[:500]}"
+    if stderr_text:
+        # -v error only prints genuine decode errors - any output here
+        # means real frame-level corruption even if ffmpeg still exited 0.
+        return False, f"Full-decode test reported decode errors: {stderr_text[:500]}"
+    return True, "ok"
+
+
 def quality_check(video_path: str, subtitle_path: str, expected_duration: float) -> tuple[bool, str]:
-    """Last-line-of-defense check before spending the day's upload slot.
-    Verifies the final render actually looks like a usable video instead of
-    a truncated/corrupted file: has both a video and audio stream, is close
-    enough to the expected length, and has real subtitles burned in via a
-    non-empty .ass file. Returns (ok, reason)."""
-    if not os.path.exists(video_path) or os.path.getsize(video_path) < MIN_FINAL_VIDEO_BYTES:
-        return False, "Final video file is missing or suspiciously small."
+    """Last-line-of-defense check before spending the day's upload slot -
+    and the single choke point every render stage's output must pass
+    through before it is allowed anywhere near upload_short(). Verifies
+    the final render actually looks like a usable, playable video instead
+    of a truncated/corrupted/empty file:
+    - file exists and isn't suspiciously small/empty
+    - ffprobe can read its container/stream metadata at all
+    - it has a real video stream, with valid codec info and dimensions
+      matching the expected 1080x1920 Shorts format
+    - it has a real audio stream (this pipeline always renders audio)
+    - frame rate is approximately 30fps, and frame count (where reported)
+      is non-zero
+    - duration is close enough to what was expected (catches truncation)
+    - ffmpeg can actually decode every frame end-to-end with no errors
+      (catches corruption metadata alone wouldn't show)
+    - the subtitle file that was supposed to be burned in is non-empty
+    Returns (ok, reason)."""
+    if not os.path.exists(video_path):
+        return False, "Final video file does not exist."
+    size = os.path.getsize(video_path)
+    if size < MIN_FINAL_VIDEO_BYTES:
+        return False, (
+            f"Final video file is suspiciously small or empty "
+            f"({size} bytes, expected at least {MIN_FINAL_VIDEO_BYTES})."
+        )
 
     try:
-        out = subprocess.run(
-            [FFPROBE_BIN, "-v", "error", "-show_entries", "stream=codec_type",
-             "-of", "csv=p=0", video_path],
-            capture_output=True, text=True, check=True, timeout=SUBPROCESS_TIMEOUT_SECONDS,
-        )
-        stream_types = out.stdout.strip().splitlines()
+        streams = _ffprobe_streams(video_path)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
+        return False, f"ffprobe could not read the final video (corrupt/unreadable container): {_proc_error_text(e, 500)}"
+    except (json.JSONDecodeError, ValueError) as e:
+        return False, f"ffprobe returned unparsable output for the final video: {e}"
     except Exception as e:
         return False, f"ffprobe failed to inspect the final video: {e}"
 
-    if "video" not in stream_types:
+    if not streams:
+        return False, "Final video has no streams at all (empty/corrupt container)."
+
+    video_streams = [s for s in streams if s.get("codec_type") == "video"]
+    audio_streams = [s for s in streams if s.get("codec_type") == "audio"]
+
+    if not video_streams:
         return False, "Final video has no video stream."
-    if "audio" not in stream_types:
+    if not audio_streams:
         return False, "Final video has no audio stream."
+
+    video_stream = video_streams[0]
+    if not video_stream.get("codec_name"):
+        return False, "Video stream has no valid codec information."
+
+    width = video_stream.get("width") or 0
+    height = video_stream.get("height") or 0
+    if width != EXPECTED_VIDEO_WIDTH or height != EXPECTED_VIDEO_HEIGHT:
+        return False, (
+            f"Final video has invalid dimensions {width}x{height}, "
+            f"expected {EXPECTED_VIDEO_WIDTH}x{EXPECTED_VIDEO_HEIGHT}."
+        )
+
+    fps_raw = str(video_stream.get("r_frame_rate") or "0/1")
+    try:
+        num_str, _, den_str = fps_raw.partition("/")
+        den = float(den_str) if den_str else 1.0
+        fps = (float(num_str) / den) if den != 0 else 0.0
+    except (ValueError, ZeroDivisionError):
+        fps = 0.0
+    if fps <= 0:
+        return False, "Final video reports an invalid (zero) frame rate."
+    if abs(fps - EXPECTED_FPS) > FPS_TOLERANCE:
+        return False, f"Final video frame rate is {fps:.1f}fps, expected approximately {EXPECTED_FPS:.0f}fps."
+
+    nb_frames_raw = video_stream.get("nb_frames")
+    if nb_frames_raw is not None:
+        try:
+            if int(nb_frames_raw) <= 0:
+                return False, "Final video reports zero frames."
+        except (ValueError, TypeError):
+            pass  # not every container/codec reports nb_frames - absence alone isn't fatal
 
     try:
         actual_duration = get_duration(video_path)
     except Exception as e:
         return False, f"Could not read final video duration: {e}"
 
+    if actual_duration <= 0:
+        return False, "Final video has zero (or invalid) duration."
     if actual_duration < max(5.0, expected_duration * MIN_DURATION_FRACTION):
         return False, (
             f"Final video is only {actual_duration:.1f}s, expected "
             f"roughly {expected_duration:.1f}s."
         )
+
+    decode_ok, decode_reason = _ffmpeg_full_decode_check(video_path)
+    if not decode_ok:
+        return False, decode_reason
 
     if not os.path.exists(subtitle_path) or os.path.getsize(subtitle_path) < 50:
         return False, "Subtitle file is missing or empty."
@@ -4011,39 +4220,70 @@ def produce_and_publish_short(
     if final_path != pre_branding_path and os.path.exists(pre_branding_path):
         os.remove(pre_branding_path)  # superseded by the branded output
 
-    # Thumbnail-friendly intro: embeds a strong ~1.2s branded "hero frame"
-    # (built from this Short's own footage) as the literal first thing in
-    # the uploaded MP4, so YouTube's Shorts UI - which auto-picks a frame
-    # near the very start rather than reliably honoring a custom
-    # thumbnails.set image - has something strong to land on. Always
-    # non-fatal: any failure here just uploads the video without it.
-    pre_thumb_intro_path = final_path
-    with_thumb_intro = None
-    try:
-        with_thumb_intro = create_thumbnail_friendly_intro(final_path, thumbnail_text, workdir)
-        if with_thumb_intro and os.path.exists(with_thumb_intro):
-            final_path = with_thumb_intro
-            if final_path != pre_thumb_intro_path and os.path.exists(pre_thumb_intro_path):
-                os.remove(pre_thumb_intro_path)  # superseded by the version with the intro frame
-        else:
-            log.warning(f"[Short {slot_index + 1}] Thumbnail-friendly intro not created - "
-                        f"uploading without it (non-fatal).")
-    except Exception as e:
-        log.warning(f"[Short {slot_index + 1}] Thumbnail-friendly intro creation raised an "
-                    f"unexpected error (non-fatal, uploading without it): {e}")
+    expected_duration = sum(durations) - TRANSITION_SECONDS * (len(durations) - 1)
 
-    expected_duration = (
-        sum(durations) - TRANSITION_SECONDS * (len(durations) - 1)
-        + (THUMBNAIL_INTRO_SECONDS if final_path == with_thumb_intro else 0)
-    )
+    # Validate the pre-overlay video BEFORE attempting the thumbnail
+    # overlay - this is the "last known-good" video the overlay step is
+    # allowed to fall back to if it produces something broken, so it must
+    # itself be known-good first.
+    pre_overlay_path = final_path
+    pre_overlay_ok, pre_overlay_reason = quality_check(pre_overlay_path, ass_path, expected_duration)
+    if not pre_overlay_ok:
+        fail(f"Quality check failed before thumbnail overlay, skipping upload: {pre_overlay_reason}")
+        return None
+
+    # Thumbnail-friendly overlay: burns a strong branded phrase onto this
+    # Short's own first ~1.2s (see apply_thumbnail_friendly_overlay()) so
+    # YouTube's Shorts UI - which auto-picks a frame near the very start
+    # rather than reliably honoring a custom thumbnails.set image - has
+    # something strong to land on. This re-encodes in place (no separate
+    # clip, no concat) and does not change duration/narration/subtitle
+    # timing. Always non-fatal AND always re-validated: if the overlaid
+    # file doesn't pass the exact same quality_check() the pre-overlay
+    # video already passed, it's discarded and the known-good pre-overlay
+    # video is used instead - a broken overlay must never reach YouTube.
+    try:
+        overlaid_path = apply_thumbnail_friendly_overlay(pre_overlay_path, thumbnail_text, workdir)
+    except Exception as e:
+        log.warning(f"[Short {slot_index + 1}] Thumbnail-friendly overlay raised an unexpected "
+                    f"error (non-fatal, uploading without it): {e}")
+        overlaid_path = None
+
+    if overlaid_path and os.path.exists(overlaid_path):
+        overlay_ok, overlay_reason = quality_check(overlaid_path, ass_path, expected_duration)
+        if overlay_ok:
+            final_path = overlaid_path
+            log.info(f"[Short {slot_index + 1}] Thumbnail-friendly overlay applied and validated.")
+        else:
+            log.warning(f"[Short {slot_index + 1}] Thumbnail overlay failed validation "
+                        f"({overlay_reason}) - discarding it and falling back to the "
+                        f"known-good pre-overlay video.")
+            if os.path.exists(overlaid_path):
+                os.remove(overlaid_path)
+            final_path = pre_overlay_path
+    else:
+        log.warning(f"[Short {slot_index + 1}] Thumbnail-friendly overlay not created - "
+                    f"uploading without it (non-fatal).")
+        final_path = pre_overlay_path
+
+    # Final gate immediately before upload - the single choke point no
+    # code path can bypass. final_path was already validated once above
+    # in whichever branch was taken (freshly-overlaid-and-accepted, or
+    # the pre-overlay fallback that passed its own check earlier), so this
+    # re-check is intentionally redundant: it guarantees that no future
+    # edit adding a new branch above can accidentally skip validation and
+    # reach upload_short() with something unverified.
     ok, reason = quality_check(final_path, ass_path, expected_duration)
     if not ok:
-        fail(f"Quality check failed, skipping upload: {reason}")
+        fail(f"Final quality check failed, skipping upload: {reason}")
         return None
+
+    if final_path != pre_overlay_path and os.path.exists(pre_overlay_path):
+        os.remove(pre_overlay_path)  # superseded by the validated overlaid output
 
     # Feature #6: text-on-frame JPEG thumbnail - kept for cross-platform
     # exports (export_for_other_platforms()); the same thumbnail_text
-    # feeding the in-video intro frame above is reused here too, so both
+    # feeding the in-video overlay above is reused here too, so both
     # outputs show identical wording.
     thumbnail_path = generate_thumbnail(final_path, title, workdir, thumbnail_text=thumbnail_text)
 
@@ -4130,13 +4370,16 @@ def cleanup_secrets_on_disk():
 
 if __name__ == "__main__":
     # Regression guards: run on every invocation, including every GitHub
-    # Actions run, before any Gemini/network work starts. Pure in-memory,
-    # no API/network calls, negligible cost - so these exact regressions
-    # can never silently return without being caught immediately.
-    # `python shorts_autopilot.py --selftest` runs just these checks and
-    # exits, without needing API keys or network access.
+    # Actions run, before any Gemini/network work starts. No API/network
+    # calls - the video-integrity self-test uses real ffmpeg/ffprobe on
+    # tiny local sample files only, never touching Gemini/Pixabay/YouTube -
+    # so these exact regressions can never silently return without being
+    # caught immediately. `python shorts_autopilot.py --selftest` runs
+    # just these checks and exits, without needing API keys or network
+    # access (aside from the local ffmpeg render itself).
     _selftest_script_tuple_unpacking()
     _selftest_thumbnail_text()
+    _selftest_video_integrity()
     if len(sys.argv) > 1 and sys.argv[1] == "--selftest":
         print("Self-test OK.")
         sys.exit(0)
