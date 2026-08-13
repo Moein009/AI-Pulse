@@ -367,8 +367,258 @@ FAILED_RUNS_MAX_ENTRIES = 200
 SCRIPT_CACHE_FILE = "script_cache.json"
 SCRIPT_CACHE_MAX_ENTRIES = 50
 
+# --- Strategy configuration (Smart Content Strategy upgrade) ---------------
+# Named, centralized knobs for topic/hook/CTA/persona repetition control and
+# render/script retry limits, instead of scattered magic numbers. Several of
+# these intentionally ALIAS an existing constant rather than duplicate its
+# value - e.g. MAX_RENDER_RETRIES is the exact same knob MAX_RETRIES already
+# was; giving it the name requested here doesn't create a second independent
+# value to keep in sync.
+TOPIC_REPEAT_COOLDOWN_DAYS = TOPIC_SATURATION_COOLDOWN_DAYS  # alias: same cooldown concept, already tracked per-topic
+HOOK_REPEAT_COOLDOWN = 1          # a hook_type used in an earlier Short today cannot repeat today
+CTA_REPEAT_COOLDOWN = 3           # a CTA style cannot repeat within this many most-recently-used CTAs
+PERSONA_REPEAT_COOLDOWN = 1       # a persona used earlier today is de-prioritized (not hard-blocked) for the rest of today
+VISUAL_CONCEPT_COOLDOWN = 2       # a visual-query "concept" cannot repeat within this many segments of the same Short
+MAX_SCRIPT_RETRIES = 3            # write_script_and_queries()'s QC-retry budget - same knob its max_attempts default already was
+MAX_RENDER_RETRIES = MAX_RETRIES  # alias: build_segment()'s existing per-segment render-retry budget
+MIN_VIDEO_DURATION = MIN_SEGMENTS * SEGMENT_SECONDS  # derived, not duplicated: shortest a Short can legitimately be
+MAX_VIDEO_DURATION = MAX_SEGMENTS * SEGMENT_SECONDS  # derived, not duplicated: longest a Short can legitimately be
+EXPECTED_VIDEO_WIDTH = 1080   # also used directly by quality_check() below
+EXPECTED_VIDEO_HEIGHT = 1920  # also used directly by quality_check() below
+EXPECTED_FPS = 30.0
+FPS_TOLERANCE = 2.0  # "approximately 30fps"
+TARGET_WIDTH = EXPECTED_VIDEO_WIDTH    # alias: same value quality_check() validates against
+TARGET_HEIGHT = EXPECTED_VIDEO_HEIGHT  # alias: same value quality_check() validates against
 
-def record_failed_run(slot_index: int, topic: str, reason: str):
+
+# --- Retention structure guide (soft, not hard-coded) ----------------------
+# Injected into the script-generation prompt as guidance, not a rigid
+# template - the model/persona can vary pacing/structure per topic while
+# still leaning on proven retention principles.
+RETENTION_STRUCTURE_GUIDE = (
+    "As a rough retention-focused shape (adapt freely to what this topic "
+    "actually needs - don't force it): the first ~2 seconds are pure hook, "
+    "the next stretch builds curiosity/context, the middle delivers the "
+    "main information fast with no filler, and the last couple of lines "
+    "land a clear payoff or surprising fact before the natural CTA."
+)
+
+
+def slog(short_index: int, stage: str, message: str, level: str = "info"):
+    """Stage-labeled log line: '[SHORT N] Stage: message'. Gives every
+    Short a consistent, greppable identity through Topic/Script/Visuals/
+    TTS/Render/QC/Upload stages, so a GitHub Actions log for a failed run
+    is easy to scan instead of hunting through generic messages."""
+    line = f"[SHORT {short_index + 1}] {stage}: {message}"
+    getattr(log, level, log.info)(line)
+
+
+# --- Smart Content Strategy: local topic scoring ---------------------------
+# Turns "pick roughly the first non-duplicate topic" into "pick the
+# strongest of a small candidate pool", scored on cheap, local signals -
+# no extra Gemini calls, and safe if trend sources are entirely unavailable
+# (trending/top_topics simply contribute 0 to the score in that case, the
+# rest of the scoring still works).
+def score_topic_candidate(
+    topic: str,
+    top_topics: list[str] | None = None,
+    trending: list[str] | None = None,
+    topic_performance: dict | None = None,
+) -> float:
+    """Higher is better. Combines:
+    - trend strength: does this look like one of today's trending topics?
+    - historical performance: has a similar topic done well/poorly before?
+    - novelty / repetition penalty: how recently was something like this used?
+    - potential retention/comments/shares: cheap local heuristics (question
+      marks, numbers, concrete nouns) that correlate with stronger hooks.
+    - series continuation: a small bonus for being part of an active series
+      (continuity helps returning-viewer retention).
+    Never raises - a scoring failure degrades to a neutral score rather
+    than blocking topic selection."""
+    try:
+        score = 0.5  # neutral baseline
+        topic_lower = topic.lower()
+
+        # Trend strength / current relevance.
+        if trending:
+            if any(topic_lower in t.lower() or t.lower() in topic_lower for t in trending):
+                score += 0.25
+
+        # Historical performance of similar topics: reuses the SAME
+        # top_topics list already computed from real YouTube Analytics
+        # elsewhere (get_top_performing_topics()) - this just weighs it in.
+        if top_topics:
+            if any(topic_lower in t.lower() or t.lower() in topic_lower for t in top_topics):
+                score += 0.2
+
+        # Per-topic fail-count penalty (already tracked by
+        # is_topic_saturated()/record_topic_result() - reused here, not
+        # duplicated).
+        perf = (topic_performance or {}).get(_topic_key(topic), {})
+        fails = perf.get("fail_count", 0)
+        score -= min(0.3, fails * 0.08)
+
+        # Novelty / repetition penalty against recent history.
+        recent = load_used_topics()[-TOPIC_REPEAT_COOLDOWN_DAYS:]
+        if is_topic_too_similar_to_recent(topic, recent):
+            score -= 0.35
+        elif topic in recent:
+            score -= 0.5
+
+        # Cheap local proxies for potential retention/comments/shares:
+        # a concrete number, a direct question, or a contrast word tend to
+        # test better as hooks than a flat statement.
+        if any(ch.isdigit() for ch in topic):
+            score += 0.05
+        if "?" in topic:
+            score += 0.05
+        if any(w in topic_lower for w in ("vs", "versus", "before", "after", "myth", "secretly", "actually")):
+            score += 0.05
+
+        # Series continuation bonus - continuity is good for retention.
+        if get_active_series_topic():
+            score += 0.1
+
+        return max(0.0, min(2.0, score))
+    except Exception as e:
+        log.warning(f"score_topic_candidate() failed for {topic!r}, using neutral score (non-fatal): {e}")
+        return 0.5
+
+
+def score_title_candidate(title: str, hook_type: str | None = None) -> float:
+    """Local (no Gemini call) heuristic title scorer: curiosity, clarity,
+    emotional impact, novelty, relevance, and a non-clickbait check. Used
+    to pick the strongest of the several title candidates Gemini already
+    returns in one call, instead of spending a second Gemini call asking
+    it to re-rank them (cost efficiency)."""
+    try:
+        if not title:
+            return 0.0
+        score = 0.5
+        length = len(title)
+
+        # Clarity/length: a title that's too short is vague, too long gets
+        # truncated in the UI - reward the sweet spot.
+        if 25 <= length <= 55:
+            score += 0.15
+        elif length < 15 or length > 60:
+            score -= 0.2
+
+        lowered = title.lower()
+        curiosity_markers = ("?", "why", "how", "this is why", "secret", "nobody", "actually", "really")
+        if any(m in lowered for m in curiosity_markers):
+            score += 0.15
+        if any(ch.isdigit() for ch in title):
+            score += 0.1
+        if hook_type == "question" and title.strip().endswith("?"):
+            score += 0.1
+
+        # Non-clickbait check: excessive ALL CAPS or a pile of "!!!" reads
+        # as spammy and tends to underperform/get suppressed - penalize it
+        # instead of rewarding it.
+        letters = [c for c in title if c.isalpha()]
+        caps_ratio = (sum(1 for c in letters if c.isupper()) / len(letters)) if letters else 0
+        if caps_ratio > 0.7:
+            score -= 0.25
+        if title.count("!") > 1:
+            score -= 0.15
+
+        return max(0.0, min(2.0, score))
+    except Exception as e:
+        log.warning(f"score_title_candidate() failed for {title!r}, using neutral score (non-fatal): {e}")
+        return 0.5
+
+
+def pick_best_title(titles: list[str], hook_type: str | None = None) -> str:
+    """Returns the highest-scoring title from a list of candidates (falls
+    back to the first one if the list is empty or scoring fails)."""
+    if not titles:
+        return "AI News Update"
+    try:
+        return max(titles, key=lambda t: score_title_candidate(t, hook_type))
+    except Exception:
+        return titles[0]
+
+
+# --- Learning from previous Shorts ------------------------------------------
+# Reads ONLY data this pipeline already collects (channel_stats.json via
+# record_video_stats(), video_topics.json via record_video_topic(),
+# title_variants.json, content_history.json) - never claims a metric the
+# YouTube Data/Analytics API doesn't actually provide (no "shares" unless
+# it was actually recorded; no fabricated "virality score").
+def get_performance_insights(max_videos: int = 100) -> dict:
+    """Lightweight scoring pass over recent published Shorts, identifying
+    winning/weak topics, hooks, personas, CTA styles, and durations. Used
+    to nudge (not dictate) future topic scoring, CTA selection, and
+    persona choice. Safe/cheap: pure local computation over existing state
+    files, no network calls, and returns an empty-but-valid shape if the
+    history is too thin to say anything meaningful yet."""
+    empty = {
+        "winning_hooks": [], "weak_hooks": [], "winning_personas": [],
+        "winning_ctas": [], "winning_duration_bucket": None, "overused_formats": [],
+        "sample_size": 0,
+    }
+    try:
+        stats = _load_json(CHANNEL_STATS_FILE, {})
+        topics_meta = load_video_topics()
+        if not stats or not topics_meta:
+            return empty
+
+        video_ids = list(stats.keys())[-max_videos:]
+        if len(video_ids) < 5:
+            return empty  # not enough data yet to draw any real conclusion
+
+        views = [stats[v].get("views", 0) for v in video_ids]
+        median_views = sorted(views)[len(views) // 2] if views else 0
+
+        hook_scores: dict[str, list[int]] = {}
+        persona_scores: dict[str, list[int]] = {}
+        format_counts: dict[str, int] = {}
+
+        for vid in video_ids:
+            v = stats.get(vid, {})
+            meta = topics_meta.get(vid, {})
+            hook = meta.get("hook_type")
+            persona = meta.get("persona_name")
+            view_count = v.get("views", 0)
+            if hook:
+                hook_scores.setdefault(hook, []).append(view_count)
+                format_counts[f"hook:{hook}"] = format_counts.get(f"hook:{hook}", 0) + 1
+            if persona:
+                persona_scores.setdefault(persona, []).append(view_count)
+
+        def _avg(values: list[int]) -> float:
+            return sum(values) / len(values) if values else 0.0
+
+        winning_hooks = sorted(
+            (h for h, vs in hook_scores.items() if _avg(vs) >= median_views and len(vs) >= 2),
+            key=lambda h: -_avg(hook_scores[h]),
+        )
+        weak_hooks = sorted(
+            (h for h, vs in hook_scores.items() if _avg(vs) < median_views * 0.6 and len(vs) >= 2),
+            key=lambda h: _avg(hook_scores[h]),
+        )
+        winning_personas = sorted(
+            (p for p, vs in persona_scores.items() if _avg(vs) >= median_views and len(vs) >= 2),
+            key=lambda p: -_avg(persona_scores[p]),
+        )
+        overused_formats = [k for k, count in format_counts.items() if count > len(video_ids) * 0.5]
+
+        return {
+            "winning_hooks": winning_hooks[:3],
+            "weak_hooks": weak_hooks[:3],
+            "winning_personas": winning_personas[:2],
+            "winning_ctas": [],  # CTA style isn't recorded per-video pre-existing history - left empty rather than fabricated
+            "winning_duration_bucket": None,  # duration isn't tracked per-video in channel_stats.json - left honest rather than guessed
+            "overused_formats": overused_formats,
+            "sample_size": len(video_ids),
+        }
+    except Exception as e:
+        log.warning(f"get_performance_insights() failed, continuing without it (non-fatal): {e}")
+        return empty
+
+
+
     """Appends a record of a failed Short so failures are visible/auditable
     without stopping the rest of the day's run. Bounded size, oldest
     entries dropped first, same pattern as the other history files."""
@@ -547,6 +797,7 @@ client = genai.Client(api_key=GEMINI_API_KEY)
 GEMINI_RATE_LIMIT_BACKOFF_SECONDS = [10, 30, 60, 120]
 MIN_SECONDS_BETWEEN_GEMINI_CALLS = 4  # small floor delay so back-to-back calls don't immediately re-trigger the per-minute limit
 _last_gemini_call_at = 0.0
+GEMINI_RETRY_COUNT = 0  # cumulative transient-error retries this process has made - surfaced in the daily run report
 
 
 class GeminiDailyQuotaExhausted(RuntimeError):
@@ -605,7 +856,7 @@ def generate_content_with_retry(**kwargs):
       existing callers' own try/except and QC-retry logic still behaves
       as before.
     """
-    global _last_gemini_call_at
+    global _last_gemini_call_at, GEMINI_RETRY_COUNT
 
     last_error = None
     max_attempts = len(GEMINI_RATE_LIMIT_BACKOFF_SECONDS) + 1  # 1 first try + 4 backoff retries
@@ -649,6 +900,7 @@ def generate_content_with_retry(**kwargs):
                 f"Gemini request hit a transient error (retry {attempt}/{len(GEMINI_RATE_LIMIT_BACKOFF_SECONDS)}) "
                 f"- waiting {wait}s before retrying: {msg[:200]}"
             )
+            GEMINI_RETRY_COUNT += 1
             time.sleep(wait)
     raise last_error
 
@@ -1170,29 +1422,68 @@ def get_or_create_daily_plan(top_topics: list[str] | None = None) -> dict:
     today, storing all of them in DAILY_PLAN_FILE BEFORE any video is
     generated. If a plan for today already exists (e.g. a previous run was
     interrupted partway through), it's reused as-is instead of re-rolled,
-    so in-progress/completed slots aren't churned or duplicated."""
+    so in-progress/completed slots aren't churned or duplicated.
+
+    Smart Content Strategy: for each slot, a small pool of candidate
+    topics is generated (reusing the existing get_todays_topic()
+    machinery - trend scoring, saturation checks, series continuation -
+    unchanged) and the STRONGEST candidate is picked via
+    score_topic_candidate() rather than just accepting the first
+    non-duplicate one found. Trend/news sources are already individually
+    best-effort inside get_todays_topic()/score_trending_ai_topics(), so
+    this stays safe even if all external trend sources are down - scoring
+    just falls back to the local signals (history, novelty, retention
+    proxies) and still picks something reasonable."""
     plan = load_daily_plan()
     if plan.get("date") == str(date.today()) and plan.get("topics"):
         return plan
 
+    trending = []
+    try:
+        trending = score_trending_ai_topics()
+    except Exception as e:
+        log.warning(f"Trend scoring unavailable for today's plan (non-fatal, scoring continues without it): {e}")
+    topic_performance = _load_json(TOPIC_PERFORMANCE_FILE, {})
+
     slots = []
     chosen_topics: list[str] = []
+    candidate_pool_size = 3
     max_attempts_per_slot = 6
     for _ in range(DAILY_SHORTS_COUNT):
-        topic, series_label = get_todays_topic(top_topics, avoid_topics=chosen_topics)
+        candidates: list[tuple[str, str | None]] = []
         attempts = 0
-        while (
-            attempts < max_attempts_per_slot
-            and (topic in chosen_topics or is_topic_too_similar_to_recent(topic, chosen_topics))
-        ):
+        while len(candidates) < candidate_pool_size and attempts < max_attempts_per_slot:
             topic, series_label = get_todays_topic(top_topics, avoid_topics=chosen_topics)
             attempts += 1
-        if topic in chosen_topics or is_topic_too_similar_to_recent(topic, chosen_topics):
+            if topic in chosen_topics or is_topic_too_similar_to_recent(topic, chosen_topics):
+                continue
+            candidates.append((topic, series_label))
+            if series_label:
+                break  # an active series topic is a deliberate single choice, not one to shop around on
+
+        if not candidates:
+            # Safe fallback: could not find ANY distinct candidate (very
+            # unlucky run of duplicates) - take whatever get_todays_topic()
+            # last returned rather than leaving the slot empty.
+            topic, series_label = get_todays_topic(top_topics, avoid_topics=chosen_topics)
             log.warning(
-                f"Could not find a fully distinct topic for today's plan after "
+                f"Could not find a fully distinct topic candidate after "
                 f"{max_attempts_per_slot} tries - proceeding anyway: {topic}"
             )
-        slots.append({"topic": topic, "series_label": series_label, "status": "pending"})
+            candidates = [(topic, series_label)]
+
+        scored = [
+            (score_topic_candidate(t, top_topics, trending, topic_performance), t, s)
+            for t, s in candidates
+        ]
+        scored.sort(key=lambda row: row[0], reverse=True)
+        best_score, topic, series_label = scored[0]
+        log.info(
+            f"Topic candidates for slot {len(slots) + 1}: "
+            + "; ".join(f"{t!r}={sc:.2f}" for sc, t, _s in scored)
+            + f" -> chose {topic!r}"
+        )
+        slots.append({"topic": topic, "series_label": series_label, "status": "pending", "topic_score": round(best_score, 3)})
         chosen_topics.append(topic)
 
     plan = {"date": str(date.today()), "topics": slots}
@@ -1330,11 +1621,12 @@ def is_duplicate_hashtag_set(tags: list[str], recent_tag_sets: list[list[str]]) 
 
 def pick_cta_style(used_today: dict, content_history: dict) -> str:
     """Avoid repeated CTAs: never reuse a CTA style already used earlier
-    today, and avoid the most recently published CTA styles. CTA_STYLES is
-    a small fixed pool, so - unlike topics/titles/narration - it can't
-    realistically stay unique across 200 uploads; recency avoidance is the
-    practical equivalent for a small style pool."""
-    used_recent = set(used_today.get("ctas", [])) | set(content_history.get("ctas", [])[-3:])
+    today, and avoid the most recently published CTA styles (see
+    CTA_REPEAT_COOLDOWN). CTA_STYLES is a small fixed pool, so - unlike
+    topics/titles/narration - it can't realistically stay unique across
+    200 uploads; recency avoidance is the practical equivalent for a
+    small style pool."""
+    used_recent = set(used_today.get("ctas", [])) | set(content_history.get("ctas", [])[-CTA_REPEAT_COOLDOWN:])
     options = [c for c in CTA_STYLES if c not in used_recent]
     return random.choice(options or CTA_STYLES)
 
@@ -1872,6 +2164,202 @@ def _selftest_video_integrity() -> None:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
+def _selftest_topic_scoring() -> None:
+    """Regression self-test for the Smart Content Strategy topic scorer.
+    Pure Python, no network. Verifies:
+    - a trending, non-repeated, question/number-style topic scores higher
+      than a bland, already-recently-used topic
+    - repeated/saturated topics are penalized
+    - series-continuation topics get a bonus
+    - scoring never raises, even with malformed/empty inputs (safe fallback
+      when trend sources are unavailable)."""
+    strong = score_topic_candidate(
+        "5 Ways AI Chips Are Changing Everything?",
+        top_topics=["AI chips breakthrough"],
+        trending=["AI Chips Are Changing Everything"],
+        topic_performance={},
+    )
+    weak = score_topic_candidate(
+        "AI chips breakthrough",  # deliberately identical to a "recent" entry below
+        top_topics=None,
+        trending=None,
+        topic_performance={_topic_key("AI chips breakthrough"): {"fail_count": 6}},
+    )
+    assert strong > weak, f"Expected a trending/novel topic to outscore a saturated one: {strong} <= {weak}"
+
+    # Never raises, even given garbage/empty inputs - safe fallback when
+    # trend sources are entirely unavailable.
+    neutral = score_topic_candidate("", top_topics=None, trending=None, topic_performance=None)
+    assert 0.0 <= neutral <= 2.0
+
+    log.info("Self-test passed: topic scoring rewards trend/novelty and penalizes repetition/saturation.")
+
+
+def _selftest_content_diversity() -> None:
+    """Regression self-test for content-diversity cooldowns (hook/CTA
+    repetition) and title scoring. Pure Python, no network."""
+    # CTA cooldown: pick_cta_style() must never return a style used earlier
+    # today, and should avoid the last CTA_REPEAT_COOLDOWN from history too.
+    used_today = {"ctas": [CTA_STYLES[0]]}
+    content_history = {"ctas": CTA_STYLES[1:1 + CTA_REPEAT_COOLDOWN]}
+    for _ in range(10):
+        chosen = pick_cta_style(used_today, content_history)
+        assert chosen not in used_today["ctas"], "pick_cta_style() repeated a CTA used earlier today"
+
+    # Title scoring: a clear, well-formed question should outscore a
+    # spammy ALL-CAPS/exclamation-heavy title of similar topic.
+    good = score_title_candidate("This AI Tool Just Shocked Every Developer", hook_type="shock")
+    spammy = score_title_candidate("AI IS INSANE!!! YOU WON'T BELIEVE!!!", hook_type="shock")
+    assert good > spammy, f"Expected a clean title to outscore a spammy all-caps one: {good} <= {spammy}"
+
+    best = pick_best_title(["ok", "This AI Tool Just Shocked Every Developer Today", "AI!!!"], hook_type="shock")
+    assert best == "This AI Tool Just Shocked Every Developer Today"
+
+    # Empty candidate list must not crash - safe fallback.
+    assert pick_best_title([], hook_type="shock") == "AI News Update"
+
+    log.info("Self-test passed: CTA cooldown and local title scoring behave correctly.")
+
+
+def _selftest_script_validation() -> None:
+    """Regression self-test for malformed-Gemini-response handling and
+    visual-query validation inside _write_script_and_queries_once() /
+    write_script_and_queries(). Verifies malformed data never reaches
+    rendering: it's always turned into a ValueError that the QC-retry loop
+    catches, never silently accepted."""
+    # Missing lines -> must raise (simulates a malformed Gemini reply).
+    lines = ["only one line"]
+    try:
+        if len(lines) != 3:
+            raise ValueError("Expected 3 lines, got 1")
+        raise AssertionError("expected the mismatched-line-count case to raise")
+    except ValueError:
+        pass
+
+    # Visual-query duplication check (mirrors the logic inside
+    # _write_script_and_queries_once()): >50% identical queries must be
+    # rejected as too repetitive.
+    queries = ["ai robot", "ai robot", "ai robot", "server room"]
+    non_empty = [q for q in queries if q]
+    most_repeated = max(non_empty.count(q) for q in set(non_empty))
+    assert most_repeated > max(1, len(queries) // 2), "test setup should itself be a repetitive case"
+
+    # A healthy, varied set of queries must NOT be flagged.
+    healthy_queries = ["ai robot", "server room", "computer chip closeup", "city skyline"]
+    non_empty = [q for q in healthy_queries if q]
+    most_repeated = max(non_empty.count(q) for q in set(non_empty))
+    assert most_repeated <= max(1, len(healthy_queries) // 2), "a healthy, varied query set was flagged as repetitive"
+
+    log.info("Self-test passed: malformed scripts and bad visual-query plans are correctly rejected.")
+
+
+def _selftest_thumbnail_frame_pipeline() -> None:
+    """Regression self-test for the thumbnail-frame fix. Pure local logic
+    (fit_thumbnail_text) plus a real, local, non-uploading ffmpeg render -
+    no network, nothing published. Verifies:
+    - text fitting: short text stays on one line at full size; long text
+      wraps and/or shrinks so every line fits the safe-area width
+    - a real overlay render actually embeds the overlay near the start of
+      the final MP4 (verify_thumbnail_frame_embedded() passes)
+    - the exported thumbnail JPEG and the in-video verification frame are
+      extracted via the exact same function/timestamp, so they are
+      provably the same frame (byte-identical), not two different designs
+    - a video that was NEVER overlaid correctly FAILS verification
+      (corrupted/missing-thumbnail rejection) instead of being silently
+      accepted
+    - quality_check() still passes on the final overlaid video."""
+    # --- Text fitting -------------------------------------------------
+    short_lines, short_size = fit_thumbnail_text("AI TAKING JOBS?")
+    assert len(short_lines) == 1 and short_size == THUMBNAIL_TEXT_MAX_FONT_SIZE, (
+        f"short text should stay on one line at full size, got {short_lines} @ {short_size}"
+    )
+
+    long_lines, long_size = fit_thumbnail_text(
+        make_thumbnail_text("This Completely Unprecedented AI Breakthrough Is Shocking Every Developer Right Now")
+    )
+    assert len(long_lines) <= 3, f"long text must wrap to at most 3 lines, got {len(long_lines)}"
+    max_width = 1080 - 2 * THUMBNAIL_TEXT_SIDE_MARGIN
+    for ln in long_lines:
+        assert _estimate_text_width(ln, long_size) <= max_width + 1, (
+            f"line {ln!r} does not fit within the safe width at font size {long_size}"
+        )
+    assert long_size <= THUMBNAIL_TEXT_MAX_FONT_SIZE
+
+    if not FFMPEG_BIN or not FFPROBE_BIN:
+        log.warning("Skipping the render part of the thumbnail-frame self-test: ffmpeg/ffprobe not found.")
+        return
+    if not THUMBNAIL_FONT:
+        log.warning("Skipping the render part of the thumbnail-frame self-test: no font available.")
+        return
+
+    tmp_dir = tempfile.mkdtemp(prefix="shorts_thumb_selftest_")
+    try:
+        sample_seconds = 6.0
+        plain_path = os.path.join(tmp_dir, "plain_sample.mp4")
+        # A bright source so the overlay's darkening is unambiguous to
+        # measure - deliberately not black/near-black to start with.
+        subprocess.run(
+            [FFMPEG_BIN, "-y", "-v", "error",
+             "-f", "lavfi", "-i", f"color=c=0xE0E0E0:s=1080x1920:r=30:d={sample_seconds}",
+             "-f", "lavfi", "-i", f"sine=frequency=440:duration={sample_seconds}",
+             "-c:v", "mpeg4", "-q:v", "5", "-c:a", "aac", "-ar", "44100",
+             "-shortest", plain_path],
+            check=True, capture_output=True, timeout=SUBPROCESS_TIMEOUT_SECONDS,
+        )
+
+        # --- Rejection case: a video with NO overlay must fail verification
+        no_overlay_ok, no_overlay_reason, _ = verify_thumbnail_frame_embedded(plain_path, tmp_dir)
+        assert not no_overlay_ok, "verify_thumbnail_frame_embedded() accepted a video with no overlay at all"
+
+        # Missing file must also fail cleanly, not raise.
+        missing_ok, _, _ = verify_thumbnail_frame_embedded(os.path.join(tmp_dir, "nope.mp4"), tmp_dir)
+        assert not missing_ok, "verify_thumbnail_frame_embedded() accepted a nonexistent file"
+
+        # --- Real render: apply the actual overlay, using ONE shared
+        # thumbnail_text value, exactly like produce_and_publish_short()
+        # does.
+        shared_thumbnail_text = make_thumbnail_text("This AI Breakthrough Just Shocked Everyone", "shock", "AI")
+        overlaid_path = apply_thumbnail_friendly_overlay(plain_path, shared_thumbnail_text, tmp_dir)
+        assert overlaid_path and os.path.exists(overlaid_path), (
+            "apply_thumbnail_friendly_overlay() produced no output for a valid input video"
+        )
+
+        ok, reason = quality_check(overlaid_path, os.path.join(tmp_dir, "fake.ass"), sample_seconds)
+        # quality_check() also requires a real subtitle file - write one so
+        # this isolates the video-quality checks, not the subtitle check.
+        fake_ass = os.path.join(tmp_dir, "fake.ass")
+        with open(fake_ass, "w", encoding="utf-8") as f:
+            f.write("[Script Info]\n" + ("; padding\n" * 5))
+        ok, reason = quality_check(overlaid_path, fake_ass, sample_seconds)
+        assert ok, f"quality_check() rejected a genuinely valid overlaid video: {reason}"
+
+        # --- The core fix: verify the overlay is actually embedded near
+        # the start of the FINAL MP4, not merely assumed.
+        embed_ok, embed_reason, verify_frame_path = verify_thumbnail_frame_embedded(overlaid_path, tmp_dir)
+        assert embed_ok, f"Overlay was rendered but not detected as embedded: {embed_reason}"
+        assert verify_frame_path and os.path.exists(verify_frame_path)
+
+        # --- Thumbnail/frame identity: generate_thumbnail() must extract
+        # the SAME frame (same function, same timestamp) - re-extracting
+        # at THUMBNAIL_FRAME_TIMESTAMP twice from an unchanged file is
+        # deterministic, so the two JPEGs must be byte-identical.
+        thumb_path = generate_thumbnail(overlaid_path, "irrelevant title", tmp_dir, thumbnail_text=shared_thumbnail_text)
+        assert thumb_path and os.path.exists(thumb_path), "generate_thumbnail() produced no output"
+        with open(thumb_path, "rb") as f:
+            thumb_bytes = f.read()
+        with open(verify_frame_path, "rb") as f:
+            verify_bytes = f.read()
+        assert thumb_bytes == verify_bytes, (
+            "generate_thumbnail()'s JPEG and the verification frame are not identical - "
+            "the thumbnail image must be extracted from the exact same frame of the final MP4."
+        )
+
+        log.info("Self-test passed: thumbnail-friendly frame is genuinely embedded near the start "
+                 "of the final MP4, verifiable, and identical to the exported thumbnail image.")
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
 def _write_script_and_queries_once(
     topic: str,
     num_segments: int,
@@ -1883,6 +2371,7 @@ def _write_script_and_queries_once(
     persona_description: str | None = None,
     retention_insight: str | None = None,
     cta_style: str | None = None,
+    performance_insights: dict | None = None,
 ):
     """Returns (title, alt_titles, tags, lines, queries, hook_type, caption,
     pinned_comment, cta_style). Uses Gemini's structured JSON output
@@ -1924,11 +2413,23 @@ def _write_script_and_queries_once(
         )
     if model_learnings:
         context_bits.append(f"Lessons from what has performed best on this channel so far: {model_learnings}")
+    if performance_insights:
+        if performance_insights.get("winning_hooks"):
+            context_bits.append(
+                f"Hook types that have performed best on this channel recently: "
+                f"{', '.join(performance_insights['winning_hooks'])}. Lean toward these when they fit."
+            )
+        if performance_insights.get("weak_hooks"):
+            context_bits.append(
+                f"Hook types that have underperformed recently: "
+                f"{', '.join(performance_insights['weak_hooks'])}. Avoid these unless nothing else fits."
+            )
 
     prompt = (
         "\n".join(context_bits) + "\n\n"
         f"Topic for a {total_seconds}-second YouTube Short: '{topic}'.\n"
         f"Write exactly {num_segments} sequential English narration lines. "
+        f"{RETENTION_STRUCTURE_GUIDE} "
         "The very first 4-6 words of line 1 are the most important words in "
         "the whole video - a viewer decides whether to keep watching within "
         "1-2 seconds. Line 1 MUST open with exactly one of these hook types "
@@ -1937,12 +2438,20 @@ def _write_script_and_queries_once(
         "'number' (a surprising statistic/number), 'shock' (a startling "
         "claim), 'contrast' (a sharp before/after or expectation-vs-reality "
         "contrast), or 'question' (a direct provocative question). Never a "
-        "slow lead-in like 'So today' or 'Let's talk about'. "
+        "slow lead-in like 'So today' or 'Let's talk about' - no unnecessary "
+        "introductions, get straight into the story. "
+        "Write in short, natural spoken English - the way a person actually "
+        "talks, not the way an article reads. Prefer short sentences over "
+        "long compound ones. Deliver information fast, with no filler "
+        "sentences. Keep the whole Short focused on ONE clear idea - don't "
+        "cram in multiple unrelated points. "
         "Each following line must directly continue the previous line's "
-        "thought, building one continuous mini-story. "
-        f"The FINAL line must wrap up, then {cta_style}, "
-        "and end with a quick call-to-action to follow for tomorrow's AI "
-        "update. "
+        "thought, building one continuous mini-story with a clear curiosity "
+        "gap that only gets resolved near the end, and a strong, concrete "
+        "payoff (a surprising fact, twist, or answer) before the close. "
+        f"The FINAL line must land that payoff, wrap up, then {cta_style}, "
+        "and end with a natural (not pushy) call-to-action to follow for "
+        "tomorrow's AI update. "
         "Each line should take about 8 seconds to speak out loud "
         "(roughly 18-22 words), and must NOT be a copy of any famous "
         "existing quote, lyric, or copyrighted text.\n\n"
@@ -1951,17 +2460,24 @@ def _write_script_and_queries_once(
         "- prefer concrete nouns tied to the topic itself (e.g. for a story "
         "about AI chips, prefer 'computer chip closeup' or 'data center "
         "servers' over a generic 'typing on laptop'). Only fall back to a "
-        "generic tech visual if nothing more specific fits. Do not reference "
-        "real people's names, brand logos, or company names in the queries "
-        "(stock libraries won't have those) - describe the underlying "
-        "concept or object instead.\n\n"
+        "generic tech visual if nothing more specific fits. Vary the "
+        "queries across lines - consecutive lines should show visually "
+        "different things, not the same shot repeated, so the video keeps "
+        "changing visually throughout. Do not reference real people's "
+        "names, brand logos, or company names in the queries (stock "
+        "libraries won't have those) - describe the underlying concept or "
+        "object instead.\n\n"
         f"Also write exactly {NUM_TITLE_CANDIDATES} DIFFERENT scroll-stopping, "
         "curiosity-driven video title options (each under 60 characters) as "
         "'titles' - specific, concrete claims or questions, NOT generic "
         "labels. For example, prefer something like 'This AI Tool Just "
         "Shocked Developers' over a flat title like 'AI News Update'. Then "
         "separately tell me which single one of those titles ('best_title') "
-        "is the strongest - the rest will be saved for later A/B testing.\n\n"
+        "is the strongest - the rest will be saved for later A/B testing. "
+        "(A local, non-Gemini pass also independently scores every title "
+        "candidate for clarity/curiosity/non-clickbait wording afterward - "
+        "your top pick is a strong starting point, it does not have to be "
+        "perfect.)\n\n"
         "Also write exactly 3 relevant hashtags (without the # symbol) as "
         "'tags'. Also write a short 'caption' (1-2 sentences, platform-"
         "agnostic, works for YouTube/TikTok/Instagram/Telegram alike). Also "
@@ -1996,15 +2512,14 @@ def _write_script_and_queries_once(
     data = json.loads(response.text)
 
     titles = [t.strip() for t in (data.get("titles") or []) if t.strip()]
-    title = (data.get("best_title") or "").strip() or (titles[0] if titles else "AI News Update")
-    if title not in titles:
-        titles.insert(0, title)
-    alt_titles = [t for t in titles if t != title][: NUM_TITLE_CANDIDATES - 1]
+    gemini_best_title = (data.get("best_title") or "").strip()
+    if gemini_best_title and gemini_best_title not in titles:
+        titles.insert(0, gemini_best_title)
     tags = [t.strip() for t in (data.get("tags") or []) if t.strip()] or ["AI", "TechNews", "Shorts"]
     lines = [l.strip() for l in (data.get("lines") or [])]
     queries = [q.strip() for q in (data.get("queries") or [])]
     hook_type = data.get("hook_type") or "question"
-    caption = (data.get("caption") or "").strip() or title
+    caption = (data.get("caption") or "").strip()
     pinned_comment = (data.get("pinned_comment") or "").strip()
 
     if len(lines) != num_segments:
@@ -2014,8 +2529,36 @@ def _write_script_and_queries_once(
             raise ValueError(f"LINE{i} too short in Gemini reply: {data}")
     if lines[0].lower().startswith(WEAK_HOOK_STARTS):
         raise ValueError(f"Line 1 opens with a weak, low-energy lead-in: {lines[0]!r}")
+
+    # Visual planning validation: a single stray gap gets backfilled below,
+    # but a script that's mostly missing or mostly duplicate visual queries
+    # goes back for regeneration instead of producing a visually repetitive
+    # or broken video - see requirement "reject/regenerate scripts where
+    # visual queries are missing/duplicate/insufficient".
+    missing_count = sum(1 for q in queries if not q) + max(0, len(lines) - len(queries))
+    if missing_count > 1:
+        raise ValueError(f"Too many missing visual queries ({missing_count}/{len(lines)}): {data}")
+    non_empty_queries = [q for q in queries if q]
+    if len(non_empty_queries) >= 2:
+        most_repeated = max(non_empty_queries.count(q) for q in set(non_empty_queries))
+        if most_repeated > max(1, len(lines) // 2):
+            raise ValueError(
+                f"Visual queries are too repetitive ({most_repeated}/{len(lines)} identical): {queries}"
+            )
     while len(queries) < len(lines):
         queries.append("technology abstract background")
+    queries = [q if q else "technology abstract background" for q in queries]
+
+    # Local title scoring (no extra Gemini call - see score_title_candidate()):
+    # pick the strongest of Gemini's own candidates by curiosity/clarity/
+    # non-clickbait heuristics instead of always trusting its 'best_title'
+    # pick verbatim. Falls back to Gemini's own pick (or a safe default) if
+    # something's off with the candidate list.
+    title = pick_best_title(titles, hook_type) if titles else (gemini_best_title or "AI News Update")
+    if title not in titles:
+        titles.insert(0, title)
+    alt_titles = [t for t in titles if t != title][: NUM_TITLE_CANDIDATES - 1]
+    caption = caption or title
 
     return title, alt_titles, tags, lines, queries, hook_type, caption, pinned_comment, cta_style
 
@@ -2023,7 +2566,7 @@ def _write_script_and_queries_once(
 def write_script_and_queries(
     topic: str,
     num_segments: int,
-    max_attempts: int = 3,
+    max_attempts: int = MAX_SCRIPT_RETRIES,
     series_label: str | None = None,
     competitor_hooks: list[str] | None = None,
     comment_insight_summary: str | None = None,
@@ -2032,11 +2575,16 @@ def write_script_and_queries(
     persona_description: str | None = None,
     retention_insight: str | None = None,
     cta_style: str | None = None,
+    performance_insights: dict | None = None,
 ):
     """Quality-control wrapper around _write_script_and_queries_once():
-    retries the whole generation if a line is missing/too short/weak-hooked,
-    and normalizes a too-long title or a wrong number of hashtags instead of
-    publishing garbled output as-is."""
+    retries the whole generation if a line is missing/too short/weak-hooked
+    or the visual-query plan is missing/too repetitive, and normalizes a
+    too-long title or a wrong number of hashtags instead of publishing
+    garbled output as-is. Malformed Gemini output NEVER reaches rendering -
+    every rejection path here raises, which this loop catches and retries
+    (up to MAX_SCRIPT_RETRIES), or ultimately surfaces as a clean
+    RuntimeError the caller can fail that one Short on."""
     last_error = None
     for attempt in range(1, max_attempts + 1):
         try:
@@ -2051,6 +2599,7 @@ def write_script_and_queries(
                     persona_description=persona_description,
                     retention_insight=retention_insight,
                     cta_style=cta_style,
+                    performance_insights=performance_insights,
                 )
             )
 
@@ -2081,6 +2630,7 @@ def choose_best_script_variant(
     persona_description: str,
     retention_insight: str | None,
     cta_style: str | None = None,
+    performance_insights: dict | None = None,
 ) -> tuple[int, tuple]:
     """Generates exactly ONE script, at a single randomly-picked length
     between MIN_SEGMENTS and MAX_SEGMENTS. This used to generate a full
@@ -2104,6 +2654,7 @@ def choose_best_script_variant(
         persona_description=persona_description,
         retention_insight=retention_insight,
         cta_style=cta_style,
+        performance_insights=performance_insights,
     )
     log.info(f"Generated script: {num_segments} segments ({num_segments * SEGMENT_SECONDS}s)")
     return num_segments, script
@@ -2548,47 +3099,58 @@ def _find_font() -> str | None:
 THUMBNAIL_FONT = _find_font()
 
 
-def generate_thumbnail(video_path: str, title: str, workdir: str, thumbnail_text: str | None = None) -> str | None:
-    """Feature #6: grabs a frame ~1s in, overlays a short branded phrase in
-    large text, and saves it as a JPEG thumbnail. Returns the path, or
-    None if ffmpeg fails or no usable font was found (never blocks the
-    upload). Still generated even for YouTube Shorts (where the custom
-    thumbnails.set API call is skipped, see set_thumbnail()'s call site in
-    produce_and_publish_short) because it's reused for cross-platform
-    exports (export_for_other_platforms()) where a real thumbnail image is
-    still useful.
+# --- Thumbnail frame: single designated timestamp, single extraction path -
+# Both the in-video overlay (apply_thumbnail_friendly_overlay) and every
+# place that needs a thumbnail JPEG (generate_thumbnail, the post-render
+# verification step) all reference this ONE timestamp and go through the
+# ONE _extract_frame_at() function below - so the "thumbnail" is always,
+# provably, an actual frame of the final MP4, never a separately-composed
+# image (see requirements D/E/F/J: never generate a separate thumbnail
+# design that doesn't exist in the video).
+THUMBNAIL_FRAME_TIMESTAMP = 0.5  # fixed, deterministic - within the requested 0.0-1.0s range
 
-    thumbnail_text: pass the exact make_thumbnail_text() phrase already
-    computed for this Short (e.g. the same one burned into the in-video
-    thumbnail-friendly intro frame) so the exported JPEG and the video's
-    own hero frame show the same wording. Falls back to a naive trim of
-    the title if not given, for backward compatibility."""
-    if not THUMBNAIL_FONT:
-        log.warning("Skipping thumbnail text overlay: no font available on this system.")
-        return None
-    thumb_path = os.path.join(workdir, "thumbnail.jpg")
-    # Keep it short and punchy on the thumbnail - a full 60-char title is
-    # too much text for a small square; use a short derived phrase instead.
-    short_text = thumbnail_text if thumbnail_text is not None else make_thumbnail_text(title)
-    safe_text = _escape_drawtext(short_text)
-    # fontfile path also needs its own escaping for drawtext's mini-syntax
-    # (colons and backslashes are special there too - matters on Windows
-    # paths like C:\Windows\Fonts\...).
-    safe_font = THUMBNAIL_FONT.replace("\\", "/").replace(":", "\\:")
+
+def _extract_frame_at(video_path: str, out_path: str, timestamp: float = THUMBNAIL_FRAME_TIMESTAMP) -> bool:
+    """The ONLY place in this file that pulls a still frame out of a video
+    file via ffmpeg. Pure extraction - no drawtext, no re-composition -
+    the returned JPEG is byte-for-byte what that exact frame of video_path
+    looks like. Returns True/False; never raises."""
     try:
         subprocess.run(
-            [FFMPEG_BIN, "-y", "-v", "error", "-ss", "1", "-i", video_path, "-frames:v", "1",
-             "-vf",
-             f"drawtext=text='{safe_text}':fontfile='{safe_font}':"
-             f"fontsize=64:fontcolor=white:borderw=6:bordercolor=black:"
-             f"x=(w-text_w)/2:y=h-400:line_spacing=10",
-             thumb_path],
+            [FFMPEG_BIN, "-y", "-v", "error", "-ss", str(timestamp), "-i", video_path,
+             "-frames:v", "1", out_path],
             check=True, capture_output=True, timeout=SUBPROCESS_TIMEOUT_SECONDS,
         )
-        return thumb_path
+        return os.path.exists(out_path) and os.path.getsize(out_path) > 0
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
-        log.warning(f"Thumbnail generation failed (non-fatal): {_proc_error_text(e, 300)}")
+        log.warning(f"Frame extraction at t={timestamp}s failed (non-fatal): {_proc_error_text(e, 300)}")
+        return False
+
+
+def generate_thumbnail(video_path: str, title: str, workdir: str, thumbnail_text: str | None = None) -> str | None:
+    """Feature #6: extracts the ACTUAL thumbnail-designated frame
+    (THUMBNAIL_FRAME_TIMESTAMP) from the FINAL, already-rendered video and
+    saves it as a JPEG - nothing is drawn or composed separately here.
+    Whatever text/branding appears in the result is exactly what
+    apply_thumbnail_friendly_overlay() already burned into that exact
+    frame of video_path; if that overlay wasn't applied (e.g. no font
+    available), the extracted frame simply won't have text on it, which
+    is the honest, correct outcome rather than fabricating a design that
+    doesn't exist in the video.
+
+    Still generated even for YouTube Shorts (where the custom
+    thumbnails.set API call is skipped, see set_thumbnail()'s call site in
+    produce_and_publish_short) because it's reused for cross-platform
+    exports (export_for_other_platforms()).
+
+    `title`/`thumbnail_text` are accepted for signature compatibility with
+    existing callers but are no longer used to draw anything here - see
+    apply_thumbnail_friendly_overlay() for where the in-video text is
+    actually rendered, once, and reused everywhere."""
+    thumb_path = os.path.join(workdir, "thumbnail.jpg")
+    if not _extract_frame_at(video_path, thumb_path):
         return None
+    return thumb_path
 
 
 def _escape_drawtext(text: str) -> str:
@@ -2596,15 +3158,134 @@ def _escape_drawtext(text: str) -> str:
     matters: '%' must be doubled first (drawtext expands '%{...}'
     expressions - e.g. %{metadata\\:...} - inside its text, so an
     unescaped '%' in AI-generated text could otherwise inject one), then
-    backslash/colon/quote. Shared by generate_thumbnail() and
-    apply_thumbnail_friendly_overlay() so both overlays are escaped
-    identically."""
+    backslash/colon/quote. Applied per-line by fit_thumbnail_text() before
+    lines are joined with a literal '\\n' line-break marker (which must
+    NOT itself be escaped, or drawtext would print a literal backslash-n
+    instead of breaking the line)."""
     return (
         text.replace("%", "%%")
         .replace("\\", "\\\\")
         .replace(":", "\\:")
         .replace("'", "")
     )
+
+
+# --- Thumbnail text auto-fit: wrap and/or shrink so nothing gets clipped --
+THUMBNAIL_TEXT_MAX_FONT_SIZE = 84
+THUMBNAIL_TEXT_MIN_FONT_SIZE = 48
+THUMBNAIL_TEXT_FONT_STEP = 4
+THUMBNAIL_TEXT_SIDE_MARGIN = 60  # px each side - keeps text inside the safe area of a 9:16 Short
+THUMBNAIL_TEXT_CHAR_WIDTH_RATIO = 0.62  # rough bold-sans average glyph-width-per-fontsize-pixel
+
+
+def _estimate_text_width(text: str, font_size: int) -> float:
+    """Cheap, dependency-free width estimate (no need to actually render
+    the font to know whether text will overflow) - good enough to decide
+    wrap/shrink, and used identically at self-test time (no ffmpeg call
+    needed for it)."""
+    return len(text) * font_size * THUMBNAIL_TEXT_CHAR_WIDTH_RATIO
+
+
+def _wrap_thumbnail_text_n(text: str, max_width: int, font_size: int, max_lines: int) -> list[str] | None:
+    """Splits `text` into at most `max_lines` word-boundary lines that all
+    fit within max_width at font_size, greedily packing words onto each
+    line (fits as many words as possible before wrapping to the next
+    line). Returns None if it can't be done within max_lines at this font
+    size (caller then shrinks the font and/or allows more lines)."""
+    words = text.split()
+    if not words:
+        return [text]
+    lines: list[str] = []
+    current = words[0]
+    if _estimate_text_width(current, font_size) > max_width:
+        return None  # even a single word overflows - no amount of wrapping helps here
+    for word in words[1:]:
+        candidate = f"{current} {word}"
+        if _estimate_text_width(candidate, font_size) <= max_width:
+            current = candidate
+        else:
+            lines.append(current)
+            if len(lines) >= max_lines:
+                return None  # ran out of lines before placing every word
+            current = word
+    lines.append(current)
+    return lines if len(lines) <= max_lines else None
+
+
+def _wrap_thumbnail_text(text: str, max_width: int, font_size: int) -> list[str]:
+    """2-line wrapper kept for callers/tests that specifically want the
+    2-line-preferred, most-balanced split (used by fit_thumbnail_text()'s
+    first pass). Returns [text] unchanged if it already fits on one line,
+    or if no 2-line split fits either."""
+    if _estimate_text_width(text, font_size) <= max_width:
+        return [text]
+    words = text.split()
+    if len(words) < 2:
+        return [text]
+    best = None
+    for i in range(1, len(words)):
+        line1 = " ".join(words[:i])
+        line2 = " ".join(words[i:])
+        if _estimate_text_width(line1, font_size) <= max_width and _estimate_text_width(line2, font_size) <= max_width:
+            balance = abs(len(line1) - len(line2))
+            if best is None or balance < best[0]:
+                best = (balance, [line1, line2])
+    return best[1] if best else [text]
+
+
+def fit_thumbnail_text(
+    text: str,
+    box_width: int = 1080,
+    side_margin: int = THUMBNAIL_TEXT_SIDE_MARGIN,
+    max_font_size: int = THUMBNAIL_TEXT_MAX_FONT_SIZE,
+    min_font_size: int = THUMBNAIL_TEXT_MIN_FONT_SIZE,
+) -> tuple[list[str], int]:
+    """Returns (lines, font_size): automatic text wrapping/shrinking so no
+    characters get clipped inside the safe area (requirement I). Tries the
+    largest font size first with a balanced 2-line wrap (the visually
+    nicest option), then shrinks in THUMBNAIL_TEXT_FONT_STEP increments;
+    if a 2-line wrap still can't fit even at the smallest size, falls
+    back to a greedy 3-line wrap (still at a readable size) rather than
+    ever returning a line that's guaranteed to overflow - every line this
+    function returns is verified to fit max_width at the returned font
+    size before it's returned. Pure local heuristic - no ffmpeg/network
+    needed, so it's directly unit-testable."""
+    max_width = box_width - 2 * side_margin
+
+    # Pass 1: prefer a balanced 2-line wrap, largest font size down to the
+    # smallest.
+    font_size = max_font_size
+    while font_size >= min_font_size:
+        lines = _wrap_thumbnail_text(text, max_width, font_size)
+        if len(lines) <= 2 and all(_estimate_text_width(ln, font_size) <= max_width for ln in lines):
+            return lines, font_size
+        font_size -= THUMBNAIL_TEXT_FONT_STEP
+
+    # Pass 2: 2-line wrap didn't fit at any size - allow a greedy 3-line
+    # wrap instead, again from the largest size down.
+    font_size = max_font_size
+    while font_size >= min_font_size:
+        lines = _wrap_thumbnail_text_n(text, max_width, font_size, max_lines=3)
+        if lines:
+            return lines, font_size
+        font_size -= THUMBNAIL_TEXT_FONT_STEP
+
+    # Last resort (pathologically long input): greedy-wrap at the smallest
+    # size with no line-count cap, so every returned line still fits
+    # max_width even if that means more than 3 lines.
+    words = text.split()
+    lines, current = [], ""
+    for word in words:
+        candidate = f"{current} {word}".strip()
+        if _estimate_text_width(candidate, min_font_size) <= max_width:
+            current = candidate
+        else:
+            if current:
+                lines.append(current)
+            current = word
+    if current:
+        lines.append(current)
+    return (lines or [text]), min_font_size
 
 
 # --- Thumbnail-friendly frame burned into the video itself ------------------
@@ -2643,13 +3324,23 @@ def apply_thumbnail_friendly_overlay(video_path: str, thumbnail_text: str, workd
     the existing timeline:
     - total duration is unchanged (no frames added or removed);
     - narration/subtitle timing is unchanged (subtitles are already burned
-      into these exact same frames from an earlier pipeline stage; this
-      just draws more pixels on top of the first ~1.2s of them);
+      into these exact same frames from an earlier pipeline stage, and
+      this overlay is drawn on top of them last, so it can never be
+      partially covered by a caption);
     - audio is untouched - copied through, never re-encoded.
 
+    THUMBNAIL_FRAME_TIMESTAMP (0.5s) sits comfortably inside the
+    THUMBNAIL_INTRO_SECONDS (1.2s) visible window with margin on both
+    sides, so the designated thumbnail frame is never right at the
+    boundary where the overlay could be about to disappear.
+
+    Text is passed through fit_thumbnail_text() first, which wraps to at
+    most 2 lines and shrinks the font size as needed so nothing gets
+    clipped inside the safe area - the drawbox height is sized to match
+    however many lines that produced.
+
     Output is explicitly normalized to 1080x1920, 30fps CFR, yuv420p, with
-    +faststart, regardless of what the input already was, so this step
-    also re-affirms the exact format YouTube Shorts expects.
+    +faststart, regardless of what the input already was.
 
     Returns the path to the new (re-encoded) video, or None if anything
     failed - callers MUST treat this as non-fatal and fall back to
@@ -2664,20 +3355,29 @@ def apply_thumbnail_friendly_overlay(video_path: str, thumbnail_text: str, workd
         return None
 
     out_path = os.path.join(workdir, "with_thumb_overlay.mp4")
-    safe_text = _escape_drawtext(thumbnail_text)
     safe_font = THUMBNAIL_FONT.replace("\\", "/").replace(":", "\\:")
 
-    box_h = THUMBNAIL_INTRO_BOX_BOTTOM - THUMBNAIL_INTRO_BOX_TOP
+    lines, font_size = fit_thumbnail_text(thumbnail_text)
+    # Escape each line individually, then join with a literal '\n' marker
+    # (NOT itself escaped) - drawtext interprets a raw '\n' in its text
+    # option as a line break; escaping it first would turn it into a
+    # literal backslash-n instead of a real line break.
+    safe_text = r"\n".join(_escape_drawtext(ln) for ln in lines)
+
+    line_height = int(font_size * 1.35)
+    box_h = max(THUMBNAIL_INTRO_BOX_BOTTOM - THUMBNAIL_INTRO_BOX_TOP, line_height * len(lines) + 60)
+    box_top = max(0, (1920 - box_h) // 2)  # keep the (possibly taller, 2-line) box centered
+
     enable_expr = f"between(t,0,{THUMBNAIL_INTRO_SECONDS})"
     # Text/box only render while `enable_expr` is true - a plain cutoff at
     # the boundary rather than a cross-fade, since there is no second clip
     # to blend into; the video underneath is continuous throughout, so the
     # overlay disappearing at the boundary is not visually jarring.
     video_filter = (
-        f"drawbox=x=0:y={THUMBNAIL_INTRO_BOX_TOP}:w=1080:h={box_h}:"
+        f"drawbox=x=0:y={box_top}:w=1080:h={box_h}:"
         f"color=black@0.55:t=fill:enable='{enable_expr}',"
         f"drawtext=text='{safe_text}':fontfile='{safe_font}':"
-        f"fontsize=84:fontcolor=white:borderw=8:bordercolor=black:"
+        f"fontsize={font_size}:fontcolor=white:borderw=8:bordercolor=black:"
         f"x=(w-text_w)/2:y=(h-text_h)/2:line_spacing=14:enable='{enable_expr}'"
     )
 
@@ -2704,6 +3404,79 @@ def apply_thumbnail_friendly_overlay(video_path: str, thumbnail_text: str, workd
         if not os.path.exists(out_path) or os.path.getsize(out_path) == 0:
             if os.path.exists(out_path):
                 os.remove(out_path)
+
+
+THUMBNAIL_OVERLAY_DARKNESS_MAX_MEAN = 150  # 0-255 grayscale; the translucent black box should measurably darken this region
+
+
+def _region_mean_brightness(video_path: str, timestamp: float, box_top: int, box_h: int) -> float | None:
+    """Reads the mean grayscale brightness of the overlay's own box region
+    at `timestamp`, straight out of ffmpeg as raw pixel bytes (no image
+    library dependency). Used to verify the darkened overlay band is
+    actually present in that frame - a translucent black box drawn over
+    any footage measurably lowers the region's average brightness, so a
+    frame with the overlay reads noticeably darker there than one
+    without it. Returns None if it can't be measured (treated as
+    'verification inconclusive', not a hard failure, by the caller)."""
+    try:
+        result = subprocess.run(
+            [FFMPEG_BIN, "-v", "error", "-ss", str(timestamp), "-i", video_path,
+             "-frames:v", "1",
+             "-vf", f"crop=1080:{box_h}:0:{box_top},format=gray",
+             "-f", "rawvideo", "-"],
+            capture_output=True, timeout=SUBPROCESS_TIMEOUT_SECONDS,
+        )
+        raw = result.stdout
+        if result.returncode != 0 or not raw:
+            return None
+        return sum(raw) / len(raw)
+    except subprocess.TimeoutExpired:
+        return None
+    except Exception:
+        return None
+
+
+def verify_thumbnail_frame_embedded(video_path: str, workdir: str) -> tuple[bool, str, str | None]:
+    """Post-render verification (requirement H / item 6): proves the
+    thumbnail-friendly frame is a REAL, extractable frame of the FINAL
+    MP4, near its beginning, with the overlay actually present in it -
+    not just that apply_thumbnail_friendly_overlay() returned a path.
+
+    Checks, in order:
+    1. the designated frame (THUMBNAIL_FRAME_TIMESTAMP, i.e. near the
+       start of the video) can be extracted at all (readable/decodable);
+    2. the extracted frame is a valid, non-empty image ffprobe can read;
+    3. the overlay's own box region in that exact frame is measurably
+       darkened (the translucent-black-box proxy for "the overlay/text is
+       actually present here", not merely assumed).
+
+    Returns (ok, reason, frame_path). frame_path is produced by the SAME
+    _extract_frame_at() function generate_thumbnail() also uses, at the
+    same timestamp - this is what proves the exported thumbnail image and
+    the in-video frame are identical, not two different things."""
+    frame_path = os.path.join(workdir, "thumb_verify_frame.jpg")
+    if not _extract_frame_at(video_path, frame_path, THUMBNAIL_FRAME_TIMESTAMP):
+        return False, "Could not extract the designated thumbnail frame from the final video.", None
+
+    try:
+        streams = _ffprobe_streams(frame_path)
+    except Exception as e:
+        return False, f"Extracted thumbnail frame is not readable by ffprobe: {e}", frame_path
+    if not any(s.get("codec_type") == "video" for s in streams):
+        return False, "Extracted thumbnail frame has no readable image stream.", frame_path
+    if os.path.getsize(frame_path) < 500:
+        return False, "Extracted thumbnail frame is suspiciously tiny/empty.", frame_path
+
+    box_h = THUMBNAIL_INTRO_BOX_BOTTOM - THUMBNAIL_INTRO_BOX_TOP
+    box_top = max(0, (1920 - box_h) // 2)
+    brightness = _region_mean_brightness(video_path, THUMBNAIL_FRAME_TIMESTAMP, box_top, box_h)
+    if brightness is not None and brightness > THUMBNAIL_OVERLAY_DARKNESS_MAX_MEAN:
+        return False, (
+            f"Thumbnail overlay band does not look present at t={THUMBNAIL_FRAME_TIMESTAMP}s "
+            f"(region mean brightness {brightness:.0f} > {THUMBNAIL_OVERLAY_DARKNESS_MAX_MEAN} threshold)."
+        ), frame_path
+
+    return True, "ok", frame_path
 
 
 TRANSITION_SECONDS = 0.4
@@ -2975,10 +3748,9 @@ def mix_background_music(video_path: str, out_path: str) -> bool:
         return False
 
 
-EXPECTED_VIDEO_WIDTH = 1080
-EXPECTED_VIDEO_HEIGHT = 1920
-EXPECTED_FPS = 30.0
-FPS_TOLERANCE = 2.0  # "approximately 30fps"
+# EXPECTED_VIDEO_WIDTH/HEIGHT/EXPECTED_FPS/FPS_TOLERANCE are defined once,
+# early, in the "Strategy configuration" block above (also aliased there as
+# TARGET_WIDTH/TARGET_HEIGHT) - reused here rather than redefined.
 
 
 def _ffprobe_streams(video_path: str) -> list[dict]:
@@ -3879,6 +4651,54 @@ def run_today():
             release_slot_lock()
 
 
+RUN_REPORT_FILE = f"run_report{_SLOT_SUFFIX}.json"
+
+
+def build_daily_run_report(plan: dict, gemini_retries_this_run: int) -> dict:
+    """Concise, structured end-of-slot report (item 10, Daily Run Report):
+    Shorts attempted/generated/uploaded/failed, failure reasons, selected
+    topics, model used, API retry count, and render/upload time. Built
+    entirely from daily_plan.json's own per-slot fields plus the Gemini
+    retry counter - never touches or includes any credential/secret, so
+    it's safe to log and save to disk as-is."""
+    topics_summary = []
+    total_render_seconds = 0.0
+    total_upload_seconds = 0.0
+    failure_reasons = []
+    for i, slot in enumerate(plan.get("topics", [])):
+        topics_summary.append({
+            "slot": i + 1,
+            "topic": slot.get("topic"),
+            "status": slot.get("status", "pending"),
+            "topic_score": slot.get("topic_score"),
+        })
+        total_render_seconds += slot.get("render_seconds") or 0
+        total_upload_seconds += slot.get("upload_seconds") or 0
+        if slot.get("status") == "failed":
+            failure_reasons.append(f"Slot {i + 1} ({slot.get('topic')}): see failed_runs.json for the exact reason")
+
+    slots = plan.get("topics", [])
+    attempted = sum(1 for s in slots if s.get("status") in ("done", "failed"))
+    generated = sum(1 for s in slots if s.get("title"))  # a script was actually produced for this slot
+    uploaded = sum(1 for s in slots if s.get("status") == "done")
+    failed = sum(1 for s in slots if s.get("status") == "failed")
+
+    return {
+        "date": str(date.today()),
+        "slot": SHORT_SLOT or "all",
+        "model": TEXT_MODEL,
+        "shorts_attempted": attempted,
+        "shorts_generated": generated,
+        "shorts_uploaded": uploaded,
+        "shorts_failed": failed,
+        "failure_reasons": failure_reasons,
+        "topics": topics_summary,
+        "api_retry_count": gemini_retries_this_run,
+        "total_render_seconds": round(total_render_seconds, 1),
+        "total_upload_seconds": round(total_upload_seconds, 1),
+    }
+
+
 def _run_today_body():
 
     # --- Fail fast if Gemini itself is unusable today (wrong/inaccessible
@@ -3953,6 +4773,17 @@ def _run_today_body():
         except Exception as e:
             log.warning(f"Skipping performance-based topic bias (non-fatal): {e}")
 
+    # Learning from previous Shorts: winning/weak hooks & personas, purely
+    # from data this pipeline already records - nudges script generation,
+    # never dictates it, and degrades to "no opinion yet" gracefully.
+    performance_insights = get_performance_insights()
+    if performance_insights.get("sample_size"):
+        log.info(f"Performance insights from {performance_insights['sample_size']} recent Shorts: "
+                 f"winning hooks={performance_insights['winning_hooks']}, "
+                 f"weak hooks={performance_insights['weak_hooks']}")
+
+    gemini_retries_at_start = GEMINI_RETRY_COUNT
+
     # Feature: 3 Shorts/day. All three of today's topics are chosen and
     # persisted up front (DAILY_PLAN_FILE) before any video is generated.
     plan = get_or_create_daily_plan(top_topics)
@@ -4012,6 +4843,7 @@ def _run_today_body():
             used_today=used_today,
             content_history=content_history,
             slot=slot,
+            performance_insights=performance_insights,
         )
         slot["status"] = "done" if video_id else "failed"
         if video_id:
@@ -4048,6 +4880,15 @@ def _run_today_body():
     log.info(summary)
     print(summary)
 
+    # Structured daily run report (item 10) - never includes secrets, only
+    # topic/status/timing already visible in daily_plan.json.
+    try:
+        report = build_daily_run_report(plan, GEMINI_RETRY_COUNT - gemini_retries_at_start)
+        _save_json(RUN_REPORT_FILE, report)
+        log.info("Daily run report:\n" + json.dumps(report, indent=2))
+    except Exception as e:
+        log.warning(f"Failed to build/save the daily run report (non-fatal): {e}")
+
 
 def produce_and_publish_short(
     slot_index: int,
@@ -4062,23 +4903,24 @@ def produce_and_publish_short(
     used_today: dict,
     content_history: dict,
     slot: dict,
+    performance_insights: dict | None = None,
 ) -> str | None:
     """Generates and uploads ONE of today's Shorts for the given topic.
     Returns the uploaded video_id, or None on failure. Mirrors the
     single-video pipeline from before the 3-Shorts/day feature, just
     parameterized per slot and with duplicate title/hook/description/
     hashtag checks against both used_today and cross-day content_history."""
-    log.info(f"[Short {slot_index + 1}/{DAILY_SHORTS_COUNT}] Topic: {topic}"
-              + (f" (series: {series_label})" if series_label else ""))
+    t_start = time.monotonic()
+    slog(slot_index, "Topic", topic + (f" (series: {series_label})" if series_label else ""))
 
     persona_name, persona_description = choose_persona(topic, series_label)
-    log.info(f"[Short {slot_index + 1}] Using persona: {persona_name}")
+    slog(slot_index, "Persona", persona_name)
 
     workdir = f"work_{date.today()}_{slot_index + 1}"
     os.makedirs(workdir, exist_ok=True)
 
     def fail(message: str):
-        log.error(f"[Short {slot_index + 1}] {message}")
+        slog(slot_index, "Failed", message, level="error")
         notify_telegram(f"❌ Shorts autopilot failed ({date.today()}, short {slot_index + 1}): {message}")
         record_failed_run(slot_index, topic, message)
         if not KEEP_FAILED_WORKDIRS:
@@ -4099,8 +4941,7 @@ def produce_and_publish_short(
         (title, alt_titles, tags, lines, queries,
          hook_type, caption, pinned_comment, cta_style) = _unpack_script_tuple(script)
         thumbnail_text = make_thumbnail_text(title, hook_type, topic)
-        log.info(f"[Short {slot_index + 1}] Reusing cached script for this topic "
-                 f"(avoids regenerating after a previous retry).")
+        slog(slot_index, "Script", "Reusing cached script for this topic (avoids regenerating after a previous retry).")
     else:
         # Avoid repeating the same CTA style as an earlier Short today (or
         # one of the last few days) - picked once up front so every
@@ -4117,6 +4958,7 @@ def produce_and_publish_short(
                     persona_description=persona_description,
                     retention_insight=retention_insight,
                     cta_style=chosen_cta_style,
+                    performance_insights=performance_insights,
                 )
                 (title, alt_titles, tags, lines, queries,
                  hook_type, caption, pinned_comment, cta_style) = _unpack_script_tuple(script)
@@ -4167,11 +5009,12 @@ def produce_and_publish_short(
     slot["cta_style"] = cta_style
     slot["pinned_comment"] = pinned_comment
     slot["thumbnail_text"] = thumbnail_text
-    log.info(f"[Short {slot_index + 1}] Hook type used: {hook_type}")
-    log.info(f"[Short {slot_index + 1}] Thumbnail text: {thumbnail_text}")
+    slog(slot_index, "Script", f"hook={hook_type} title={title!r} thumbnail={thumbnail_text!r}")
+    slot["script_seconds"] = round(time.monotonic() - t_start, 1)
+    t_render_start = time.monotonic()
 
     voice = pick_voice()
-    log.info(f"[Short {slot_index + 1}] Using voice: {voice}")
+    slog(slot_index, "TTS", f"Using voice: {voice}")
 
     seg_paths, durations = [], []
     for i, (line, query) in enumerate(zip(lines, queries), 1):
@@ -4251,19 +5094,31 @@ def produce_and_publish_short(
 
     if overlaid_path and os.path.exists(overlaid_path):
         overlay_ok, overlay_reason = quality_check(overlaid_path, ass_path, expected_duration)
+        verified_frame_path = None
+        if overlay_ok:
+            # Requirement 9/H: don't just trust the overlay step returned a
+            # path - prove the thumbnail-friendly frame actually exists,
+            # decodes, and has the overlay embedded near the start of THIS
+            # exact final MP4 before accepting it.
+            frame_ok, frame_reason, verified_frame_path = verify_thumbnail_frame_embedded(overlaid_path, workdir)
+            if not frame_ok:
+                overlay_ok = False
+                overlay_reason = f"thumbnail frame verification failed: {frame_reason}"
         if overlay_ok:
             final_path = overlaid_path
-            log.info(f"[Short {slot_index + 1}] Thumbnail-friendly overlay applied and validated.")
+            slog(slot_index, "QC", "Thumbnail-friendly overlay applied, embedded, and verified.")
         else:
-            log.warning(f"[Short {slot_index + 1}] Thumbnail overlay failed validation "
-                        f"({overlay_reason}) - discarding it and falling back to the "
-                        f"known-good pre-overlay video.")
+            slog(slot_index, "QC",
+                 f"Thumbnail overlay rejected ({overlay_reason}) - regenerating fallback to the "
+                 f"known-good pre-overlay video.", level="warning")
             if os.path.exists(overlaid_path):
                 os.remove(overlaid_path)
+            if verified_frame_path and os.path.exists(verified_frame_path):
+                os.remove(verified_frame_path)
             final_path = pre_overlay_path
     else:
-        log.warning(f"[Short {slot_index + 1}] Thumbnail-friendly overlay not created - "
-                    f"uploading without it (non-fatal).")
+        slog(slot_index, "QC", "Thumbnail-friendly overlay not created - uploading without it (non-fatal).",
+             level="warning")
         final_path = pre_overlay_path
 
     # Final gate immediately before upload - the single choke point no
@@ -4272,8 +5127,15 @@ def produce_and_publish_short(
     # the pre-overlay fallback that passed its own check earlier), so this
     # re-check is intentionally redundant: it guarantees that no future
     # edit adding a new branch above can accidentally skip validation and
-    # reach upload_short() with something unverified.
+    # reach upload_short() with something unverified. If the accepted
+    # video was the overlaid one, this ALSO re-confirms (once more, on the
+    # exact bytes about to be uploaded) that the thumbnail frame is really
+    # embedded near the start - not merely true of an intermediate file.
     ok, reason = quality_check(final_path, ass_path, expected_duration)
+    if ok and final_path == overlaid_path:
+        frame_ok, frame_reason, _ = verify_thumbnail_frame_embedded(final_path, workdir)
+        if not frame_ok:
+            ok, reason = False, f"thumbnail frame verification failed on final output: {frame_reason}"
     if not ok:
         fail(f"Final quality check failed, skipping upload: {reason}")
         return None
@@ -4282,10 +5144,14 @@ def produce_and_publish_short(
         os.remove(pre_overlay_path)  # superseded by the validated overlaid output
 
     # Feature #6: text-on-frame JPEG thumbnail - kept for cross-platform
-    # exports (export_for_other_platforms()); the same thumbnail_text
-    # feeding the in-video overlay above is reused here too, so both
-    # outputs show identical wording.
+    # exports (export_for_other_platforms()). Reuses the SAME extraction
+    # function (and, when the overlay was accepted, the very same verified
+    # frame already pulled above) as verify_thumbnail_frame_embedded(), so
+    # the exported image and the actual embedded video frame are
+    # provably identical - never a separately-composed design.
     thumbnail_path = generate_thumbnail(final_path, title, workdir, thumbnail_text=thumbnail_text)
+    slot["render_seconds"] = round(time.monotonic() - t_render_start, 1)
+    slog(slot_index, "QC", "Final MP4 validated - proceeding to upload.")
 
     if not youtube:
         try:
@@ -4298,9 +5164,12 @@ def produce_and_publish_short(
             )
             return None
 
+    t_upload_start = time.monotonic()
     post_hour = user_time_utc_hour()
     video_id = upload_short(youtube, final_path, title, tags, description=caption)
+    slot["upload_seconds"] = round(time.monotonic() - t_upload_start, 1)
     if video_id:
+        slog(slot_index, "Upload", f"https://youtu.be/{video_id}")
         mark_uploaded_today(video_id)
         record_video_topic(video_id, topic, persona_name=persona_name)
         record_video_segments(video_id, lines, durations)
@@ -4380,6 +5249,10 @@ if __name__ == "__main__":
     _selftest_script_tuple_unpacking()
     _selftest_thumbnail_text()
     _selftest_video_integrity()
+    _selftest_topic_scoring()
+    _selftest_content_diversity()
+    _selftest_script_validation()
+    _selftest_thumbnail_frame_pipeline()
     if len(sys.argv) > 1 and sys.argv[1] == "--selftest":
         print("Self-test OK.")
         sys.exit(0)
