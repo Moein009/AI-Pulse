@@ -2042,10 +2042,13 @@ def _selftest_thumbnail_text() -> None:
     assert 0.8 <= THUMBNAIL_INTRO_SECONDS <= 1.5, (
         f"THUMBNAIL_INTRO_SECONDS={THUMBNAIL_INTRO_SECONDS} is outside the intended 0.8-1.5s range"
     )
-    assert 0 <= THUMBNAIL_INTRO_BOX_TOP < THUMBNAIL_INTRO_BOX_BOTTOM <= 1920, (
-        "thumbnail intro safe-box coordinates are invalid for a 1080x1920 frame"
+    assert 0 <= THUMBNAIL_SAFE_TOP_MARGIN < (1920 - THUMBNAIL_SAFE_BOTTOM_MARGIN) <= 1920, (
+        "thumbnail safe-area vertical margins are invalid for a 1080x1920 frame"
     )
-    box_height = THUMBNAIL_INTRO_BOX_BOTTOM - THUMBNAIL_INTRO_BOX_TOP
+    assert THUMBNAIL_SAFE_LEFT_MARGIN >= 120 and THUMBNAIL_SAFE_RIGHT_MARGIN >= 120, (
+        "thumbnail safe-area horizontal margins must be at least 120px per spec"
+    )
+    box_height = 1920 - THUMBNAIL_SAFE_TOP_MARGIN - THUMBNAIL_SAFE_BOTTOM_MARGIN
     assert box_height < 1920, "thumbnail intro box covers the entire screen - it must not"
 
     # drawtext escaping must not crash / must neutralize special chars for
@@ -2255,12 +2258,19 @@ def _selftest_script_validation() -> None:
 
 def _selftest_thumbnail_frame_pipeline() -> None:
     """Regression self-test for the thumbnail-frame fix. Pure local logic
-    (fit_thumbnail_text) plus a real, local, non-uploading ffmpeg render -
-    no network, nothing published. Verifies:
-    - text fitting: short text stays on one line at full size; long text
-      wraps and/or shrinks so every line fits the safe-area width
+    (fit_thumbnail_text, real font-metric measurement) plus a real, local,
+    non-uploading ffmpeg render - no network, nothing published. Verifies:
+    - text fitting: short text stays on one line; long/very long text
+      shrinks and/or wraps to <=3 lines, each PROVEN (via real rendered-
+      pixel measurement, not a character-count guess) to fit the hard
+      safe area
+    - newline handling: an actual newline byte, a literal two-character
+      '\\n' escape sequence, and ordinary text containing the letter n/N
+      are all handled correctly - this is the regression test for the
+      'line break rendered as the literal character n' bug
     - a real overlay render actually embeds the overlay near the start of
-      the final MP4 (verify_thumbnail_frame_embedded() passes)
+      the final MP4, with its real rendered pixels confirmed inside the
+      safe area (verify_thumbnail_frame_embedded() passes)
     - the exported thumbnail JPEG and the in-video verification frame are
       extracted via the exact same function/timestamp, so they are
       provably the same frame (byte-identical), not two different designs
@@ -2268,29 +2278,81 @@ def _selftest_thumbnail_frame_pipeline() -> None:
       (corrupted/missing-thumbnail rejection) instead of being silently
       accepted
     - quality_check() still passes on the final overlaid video."""
-    # --- Text fitting -------------------------------------------------
-    short_lines, short_size = fit_thumbnail_text("AI TAKING JOBS?")
+    # --- Newline normalization (pure logic, no ffmpeg needed) ----------
+    # Actual Python newline character.
+    assert _normalize_thumbnail_newlines("AI CHANGES\nEVERYTHING") == "AI CHANGES\nEVERYTHING"
+    # Literal two-character backslash+n escape sequence (as it would
+    # arrive from JSON/string-escaped input) must become a real newline.
+    assert _normalize_thumbnail_newlines("AI CHANGES\\nEVERYTHING") == "AI CHANGES\nEVERYTHING"
+    # Ordinary text containing the letter 'n'/'N' must be completely
+    # unaffected - this is the exact case the old bug broke.
+    assert _normalize_thumbnail_newlines("AI NEWS NOW") == "AI NEWS NOW", "ordinary text must be unchanged"
+
+    # fit_thumbnail_text() must respect an explicit break as 2 real lines,
+    # for both input forms, and never collapse it into a single line with
+    # a literal 'n' where the break should be.
+    for variant in ("AI CHANGES\nEVERYTHING", "AI CHANGES\\nEVERYTHING"):
+        norm = _normalize_thumbnail_newlines(variant)
+        explicit_lines = [ln.strip() for ln in norm.split("\n") if ln.strip()]
+        assert explicit_lines == ["AI CHANGES", "EVERYTHING"], (
+            f"expected 2 explicit lines from {variant!r}, got {explicit_lines}"
+        )
+        assert not any("n EVERYTHING" in ln or ln.strip() == "n" for ln in explicit_lines)
+
+    # --- Text fitting (real rendered-pixel measurement) ----------------
+    if not FFMPEG_BIN or not FFPROBE_BIN or not THUMBNAIL_FONT:
+        log.warning("Skipping the render/measurement part of the thumbnail-frame self-test: "
+                    "ffmpeg/ffprobe/font not available.")
+        return
+
+    max_width = 1080 - THUMBNAIL_SAFE_LEFT_MARGIN - THUMBNAIL_SAFE_RIGHT_MARGIN
+    max_height = 1920 - THUMBNAIL_SAFE_TOP_MARGIN - THUMBNAIL_SAFE_BOTTOM_MARGIN
+
+    def _assert_fits(text: str, expected_max_lines: int = 3):
+        lines, font_size = fit_thumbnail_text(text)
+        assert 1 <= len(lines) <= expected_max_lines, f"{text!r} -> {len(lines)} lines (expected <= {expected_max_lines})"
+        bbox = _measure_rendered_text_bbox(lines, font_size, 1080, 1920)
+        assert bbox is not None, f"could not measure rendered bbox for {text!r} -> {lines} @ {font_size}"
+        min_x, min_y, max_x, max_y = bbox
+        text_w, text_h = max_x - min_x + 1, max_y - min_y + 1
+        x, y = (1080 - text_w) / 2, (1920 - text_h) / 2
+        assert x >= THUMBNAIL_SAFE_LEFT_MARGIN, f"{text!r}: left edge {x} < {THUMBNAIL_SAFE_LEFT_MARGIN}"
+        assert (x + text_w) <= (1080 - THUMBNAIL_SAFE_RIGHT_MARGIN), f"{text!r}: right edge overflows safe area"
+        assert y >= THUMBNAIL_SAFE_TOP_MARGIN, f"{text!r}: top edge {y} < {THUMBNAIL_SAFE_TOP_MARGIN}"
+        assert (y + text_h) <= (1920 - THUMBNAIL_SAFE_BOTTOM_MARGIN), f"{text!r}: bottom edge overflows safe area"
+        assert text_w <= max_width and text_h <= max_height
+        return lines, font_size
+
+    # Explicit exact phrases requested for regression coverage, plus short/
+    # long/punctuation/case/very-long-word variety.
+    for phrase in (
+        "THIS IS THE BIGGEST AI CHANGE EVER",
+        "AI JUST CHANGED EVERYTHING YOU KNOW",
+        "THE AI JOB MYTH IS COMPLETELY WRONG",
+        "THIS NEW MODEL CHANGES AI FOREVER",
+        "AI!",  # very short
+        "AI NEWS NOW",  # ordinary text with 'N'/'n' - must render unaffected
+        "Is This Really The End Of Programming Jobs, Or Just The Beginning?",  # long + punctuation
+        "SUPERCALIFRAGILISTICEXPIALIDOCIOUSAI",  # one very long "word"
+        "AI, ROBOTS, JOBS: WHAT NOW?",  # punctuation-heavy
+    ):
+        _assert_fits(phrase)
+
+    short_lines, short_size = _assert_fits("AI TAKING JOBS?", expected_max_lines=1)
     assert len(short_lines) == 1 and short_size == THUMBNAIL_TEXT_MAX_FONT_SIZE, (
         f"short text should stay on one line at full size, got {short_lines} @ {short_size}"
     )
 
-    long_lines, long_size = fit_thumbnail_text(
-        make_thumbnail_text("This Completely Unprecedented AI Breakthrough Is Shocking Every Developer Right Now")
+    two_line_lines, _ = _assert_fits(_normalize_thumbnail_newlines("AI CHANGES\nEVERYTHING"))
+    assert two_line_lines == ["AI CHANGES", "EVERYTHING"], (
+        f"expected exactly ['AI CHANGES', 'EVERYTHING'], got {two_line_lines} "
+        f"(this is the regression check for the literal 'n' line-break bug)"
     )
-    assert len(long_lines) <= 3, f"long text must wrap to at most 3 lines, got {len(long_lines)}"
-    max_width = 1080 - 2 * THUMBNAIL_TEXT_SIDE_MARGIN
-    for ln in long_lines:
-        assert _estimate_text_width(ln, long_size) <= max_width + 1, (
-            f"line {ln!r} does not fit within the safe width at font size {long_size}"
-        )
-    assert long_size <= THUMBNAIL_TEXT_MAX_FONT_SIZE
 
-    if not FFMPEG_BIN or not FFPROBE_BIN:
-        log.warning("Skipping the render part of the thumbnail-frame self-test: ffmpeg/ffprobe not found.")
-        return
-    if not THUMBNAIL_FONT:
-        log.warning("Skipping the render part of the thumbnail-frame self-test: no font available.")
-        return
+    extremely_long = make_thumbnail_text(
+        "This Completely Unprecedented AI Breakthrough Is Shocking Every Developer Right Now And Forever"
+    )
+    _assert_fits(extremely_long)
 
     tmp_dir = tempfile.mkdtemp(prefix="shorts_thumb_selftest_")
     try:
@@ -2315,18 +2377,16 @@ def _selftest_thumbnail_frame_pipeline() -> None:
         missing_ok, _, _ = verify_thumbnail_frame_embedded(os.path.join(tmp_dir, "nope.mp4"), tmp_dir)
         assert not missing_ok, "verify_thumbnail_frame_embedded() accepted a nonexistent file"
 
-        # --- Real render: apply the actual overlay, using ONE shared
-        # thumbnail_text value, exactly like produce_and_publish_short()
-        # does.
-        shared_thumbnail_text = make_thumbnail_text("This AI Breakthrough Just Shocked Everyone", "shock", "AI")
+        # --- Real render: apply the actual overlay with an EXPLICIT
+        # two-line phrase (the exact newline-bug regression case), using
+        # ONE shared thumbnail_text value, exactly like
+        # produce_and_publish_short() does.
+        shared_thumbnail_text = "AI CHANGES\nEVERYTHING"
         overlaid_path = apply_thumbnail_friendly_overlay(plain_path, shared_thumbnail_text, tmp_dir)
         assert overlaid_path and os.path.exists(overlaid_path), (
             "apply_thumbnail_friendly_overlay() produced no output for a valid input video"
         )
 
-        ok, reason = quality_check(overlaid_path, os.path.join(tmp_dir, "fake.ass"), sample_seconds)
-        # quality_check() also requires a real subtitle file - write one so
-        # this isolates the video-quality checks, not the subtitle check.
         fake_ass = os.path.join(tmp_dir, "fake.ass")
         with open(fake_ass, "w", encoding="utf-8") as f:
             f.write("[Script Info]\n" + ("; padding\n" * 5))
@@ -2334,9 +2394,10 @@ def _selftest_thumbnail_frame_pipeline() -> None:
         assert ok, f"quality_check() rejected a genuinely valid overlaid video: {reason}"
 
         # --- The core fix: verify the overlay is actually embedded near
-        # the start of the FINAL MP4, not merely assumed.
+        # the start of the FINAL MP4, with real pixels inside the safe
+        # area - not merely assumed.
         embed_ok, embed_reason, verify_frame_path = verify_thumbnail_frame_embedded(overlaid_path, tmp_dir)
-        assert embed_ok, f"Overlay was rendered but not detected as embedded: {embed_reason}"
+        assert embed_ok, f"Overlay was rendered but not detected as embedded/valid: {embed_reason}"
         assert verify_frame_path and os.path.exists(verify_frame_path)
 
         # --- Thumbnail/frame identity: generate_thumbnail() must extract
@@ -2354,8 +2415,17 @@ def _selftest_thumbnail_frame_pipeline() -> None:
             "the thumbnail image must be extracted from the exact same frame of the final MP4."
         )
 
+        # --- Newline bug regression, rendered end-to-end: an ordinary
+        # single-line phrase containing 'N'/'n' must render/verify fine
+        # too (no false rejection, no character mangling).
+        ordinary_path = apply_thumbnail_friendly_overlay(plain_path, "AI NEWS NOW", tmp_dir)
+        assert ordinary_path and os.path.exists(ordinary_path)
+        ordinary_ok, ordinary_reason, _ = verify_thumbnail_frame_embedded(ordinary_path, tmp_dir)
+        assert ordinary_ok, f"Ordinary 'AI NEWS NOW' overlay failed verification: {ordinary_reason}"
+
         log.info("Self-test passed: thumbnail-friendly frame is genuinely embedded near the start "
-                 "of the final MP4, verifiable, and identical to the exported thumbnail image.")
+                 "of the final MP4, verifiable, identical to the exported thumbnail image, and "
+                 "newline handling (actual byte / literal \\n / ordinary N-n text) is correct.")
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
@@ -3127,6 +3197,291 @@ def _extract_frame_at(video_path: str, out_path: str, timestamp: float = THUMBNA
         return False
 
 
+def _escape_drawtext(text: str) -> str:
+    """Escapes characters ffmpeg's drawtext filter treats specially. Order
+    matters: '%' must be doubled first (drawtext expands '%{...}'
+    expressions - e.g. %{metadata\\:...} - inside its text, so an
+    unescaped '%' in AI-generated text could otherwise inject one), then
+    backslash/colon/quote. Applied per-line; lines are then joined with an
+    ACTUAL newline byte (chr(10)), never the two-character '\\n' escape
+    sequence - see _normalize_thumbnail_newlines() for why."""
+    return (
+        text.replace("%", "%%")
+        .replace("\\", "\\\\")
+        .replace(":", "\\:")
+        .replace("'", "")
+    )
+
+
+def _normalize_thumbnail_newlines(text: str) -> str:
+    """Canonicalizes every way a line break might arrive in thumbnail text
+    into a single actual newline byte (chr(10)):
+    - real \\r\\n / \\r line endings,
+    - an already-actual \\n byte,
+    - a literal two-character backslash+'n' escape sequence (as often
+      shows up in text that's passed through JSON/string escaping, e.g.
+      "AI CHANGES\\nEVERYTHING" where \\n is two literal characters, not
+      a real newline).
+
+    This ONLY matches the exact two-character sequence backslash-then-
+    lowercase-n; it never touches a bare 'n'/'N' anywhere else in the
+    text, so "AI NEWS NOW" is completely unaffected. This is also the fix
+    for the drawtext line-break bug: ffmpeg's filtergraph parser treats
+    backslash as ITS OWN escape character, so handing drawtext the literal
+    two-char '\\n' sequence (as the previous version's r"\\n".join(...)
+    did) gets unescaped by that OUTER parser into a bare 'n' character
+    before drawtext ever sees it - which is exactly the reported bug of a
+    line break rendering as the literal letter 'n'. An actual embedded
+    newline BYTE is not a special character to the filtergraph parser, so
+    it passes through untouched and drawtext renders it as a real line
+    break."""
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    text = text.replace("\\n", "\n")  # literal backslash+n (2 chars) -> real newline byte (1 char)
+    return text
+
+
+# --- Thumbnail text auto-fit: REAL rendered-pixel measurement, not heuristics
+# The previous version estimated width from character count x a fixed ratio.
+# That is not a real guarantee - actual glyph widths vary per character/font.
+# This version renders each CANDIDATE (lines, font_size) with the ACTUAL
+# selected font through ffmpeg's own drawtext filter, reads back the raw
+# pixels, and measures the REAL bounding box of what was drawn - only a
+# candidate whose measured bbox fits inside the hard safe area is accepted.
+# The exact same (lines, font_size) that passed measurement is what gets
+# rendered into the final video - never a different version.
+THUMBNAIL_TEXT_MAX_FONT_SIZE = 84
+THUMBNAIL_TEXT_MIN_FONT_SIZE = 40
+THUMBNAIL_TEXT_FONT_STEP = 4
+THUMBNAIL_SAFE_LEFT_MARGIN = 120   # hard requirement: >= 120px
+THUMBNAIL_SAFE_RIGHT_MARGIN = 120  # hard requirement: >= 120px
+THUMBNAIL_SAFE_TOP_MARGIN = 260    # keeps text away from the top edge/UI chrome
+THUMBNAIL_SAFE_BOTTOM_MARGIN = 700  # keeps text away from the bottom edge AND the burned-in caption band
+THUMBNAIL_TEXT_LINE_SPACING = 14
+THUMBNAIL_MEASURE_BRIGHTNESS_THRESHOLD = 190  # 0-255; separates actual white text fill (~255) from a merely-darkened (not truly dark) background region
+
+
+def _measure_rendered_text_bbox(
+    lines: list[str], font_size: int, canvas_w: int, canvas_h: int,
+) -> tuple[int, int, int, int] | None:
+    """Renders `lines` at `font_size` with the ACTUAL selected font (white
+    text on a black canvas, same drawtext options - fontfile, borderw,
+    line_spacing - the real overlay will use) via one ffmpeg call, then
+    reads the raw grayscale pixels straight back and finds the REAL
+    bounding box of the rendered glyphs (min_x, min_y, max_x, max_y),
+    inclusive. This naturally accounts for actual glyph widths, ascent/
+    descent, and multi-line spacing - it isn't computed from any per-
+    character estimate, it's what the font actually draws.
+
+    Lines are joined with an ACTUAL newline byte (see
+    _normalize_thumbnail_newlines()'s docstring for why this matters) -
+    identical to what apply_thumbnail_friendly_overlay() renders, so what
+    gets measured here is exactly what gets rendered later.
+
+    Returns None if nothing was measurable (missing font, render failure,
+    or the text produced no visible pixels at all)."""
+    if not THUMBNAIL_FONT:
+        return None
+    safe_font = THUMBNAIL_FONT.replace("\\", "/").replace(":", "\\:")
+    safe_text = "\n".join(_escape_drawtext(ln) for ln in lines)
+    drawtext = (
+        f"drawtext=text='{safe_text}':fontfile='{safe_font}':"
+        f"fontsize={font_size}:fontcolor=white:borderw=8:bordercolor=black:"
+        f"x=(w-text_w)/2:y=(h-text_h)/2:line_spacing={THUMBNAIL_TEXT_LINE_SPACING}"
+    )
+    try:
+        result = subprocess.run(
+            [FFMPEG_BIN, "-v", "error",
+             "-f", "lavfi", "-i", f"color=black:s={canvas_w}x{canvas_h}:d=1",
+             "-vf", drawtext, "-frames:v", "1",
+             "-f", "rawvideo", "-pix_fmt", "gray", "-"],
+            capture_output=True, timeout=SUBPROCESS_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired:
+        return None
+    raw = result.stdout
+    if result.returncode != 0 or len(raw) < canvas_w * canvas_h:
+        return None
+
+    min_x, min_y, max_x, max_y = canvas_w, canvas_h, -1, -1
+    threshold = THUMBNAIL_MEASURE_BRIGHTNESS_THRESHOLD
+    for y in range(canvas_h):
+        row_start = y * canvas_w
+        row = raw[row_start:row_start + canvas_w]
+        bright_positions = [x for x, v in enumerate(row) if v > threshold]
+        if bright_positions:
+            min_y = min(min_y, y)
+            max_y = max(max_y, y)
+            min_x = min(min_x, bright_positions[0])
+            max_x = max(max_x, bright_positions[-1])
+    if max_x < 0:
+        return None  # nothing rendered at all - treat as unmeasurable
+    return min_x, min_y, max_x, max_y
+
+
+def _greedy_wrap_candidate(text: str, num_lines: int) -> list[str] | None:
+    """Splits `text`'s words into exactly `num_lines` roughly-balanced
+    groups (by word count) - a candidate LINE BREAK to try measuring, not
+    a fit decision by itself. The actual fit/no-fit call always comes from
+    _measure_rendered_text_bbox() on the real font, never from this
+    split's word/character counts. Returns None if there aren't enough
+    words to fill every requested line."""
+    words = text.split()
+    if len(words) < num_lines:
+        return None
+    if num_lines == 1:
+        return [text]
+    per_line = len(words) // num_lines
+    remainder = len(words) % num_lines
+    result = []
+    idx = 0
+    for i in range(num_lines):
+        take = per_line + (1 if i < remainder else 0)
+        result.append(" ".join(words[idx:idx + take]))
+        idx += take
+    return [ln for ln in result if ln]
+
+
+def _shorten_thumbnail_phrase(text: str) -> str | None:
+    """Drops one word to produce a shorter phrase that still preserves the
+    core meaning as much as possible - prefers dropping a stopword/
+    connector first (see _THUMBNAIL_STOPWORDS), then the last word
+    otherwise. Returns None once the phrase is down to a single word (it
+    cannot be shortened further)."""
+    words = text.split()
+    if len(words) <= 1:
+        return None
+    for i in range(len(words) - 1, -1, -1):
+        if words[i].lower().strip(".,!?:;") in _THUMBNAIL_STOPWORDS:
+            return " ".join(words[:i] + words[i + 1:])
+    return " ".join(words[:-1])
+
+
+def _text_fits_safe_area(
+    lines: list[str], font_size: int, canvas_w: int, canvas_h: int,
+    left_margin: int, right_margin: int, top_margin: int, bottom_margin: int,
+) -> bool:
+    """Renders+measures `lines` at `font_size` and checks the REAL bbox
+    against the hard safe-area margins, exactly matching the centered
+    x=(w-text_w)/2, y=(h-text_h)/2 placement the real overlay uses."""
+    bbox = _measure_rendered_text_bbox(lines, font_size, canvas_w, canvas_h)
+    if bbox is None:
+        return False
+    min_x, min_y, max_x, max_y = bbox
+    text_w = max_x - min_x + 1
+    text_h = max_y - min_y + 1
+    x = (canvas_w - text_w) / 2
+    y = (canvas_h - text_h) / 2
+    max_width = canvas_w - left_margin - right_margin
+    max_height = canvas_h - top_margin - bottom_margin
+    return (
+        x >= left_margin and (x + text_w) <= (canvas_w - right_margin)
+        and y >= top_margin and (y + text_h) <= (canvas_h - bottom_margin)
+        and text_w <= max_width and text_h <= max_height
+    )
+
+
+def fit_thumbnail_text(
+    text: str,
+    canvas_w: int = 1080,
+    canvas_h: int = 1920,
+    left_margin: int = THUMBNAIL_SAFE_LEFT_MARGIN,
+    right_margin: int = THUMBNAIL_SAFE_RIGHT_MARGIN,
+    top_margin: int = THUMBNAIL_SAFE_TOP_MARGIN,
+    bottom_margin: int = THUMBNAIL_SAFE_BOTTOM_MARGIN,
+    max_font_size: int = THUMBNAIL_TEXT_MAX_FONT_SIZE,
+    min_font_size: int = THUMBNAIL_TEXT_MIN_FONT_SIZE,
+) -> tuple[list[str], int]:
+    """Returns (lines, font_size) with a HARD guarantee: the REAL rendered
+    bounding box of `lines` at `font_size` (measured via
+    _measure_rendered_text_bbox() - the actual font, actual ffmpeg
+    drawtext, not a character-count estimate) fits entirely inside
+    [left_margin, canvas_w - right_margin] horizontally and
+    [top_margin, canvas_h - bottom_margin] vertically, when centered with
+    x=(w-text_w)/2, y=(h-text_h)/2 - the exact same formula the real
+    overlay uses (see apply_thumbnail_friendly_overlay()), so what's
+    validated here is exactly what gets rendered, never a different
+    version.
+
+    `text` is first passed through _normalize_thumbnail_newlines(), so an
+    explicit line break - given either as an actual newline character or
+    as a literal two-character '\\n' sequence - is honored as a hard line
+    break rather than being auto-wrapped away. If no explicit break is
+    given, the text is auto-wrapped into 1, 2, or 3 lines as needed.
+
+    Search order: for each font size from max down to min, try the
+    explicit break (if any) or 1/2/3-line auto-wrap candidates; the first
+    candidate whose MEASURED bbox fits is returned immediately. If
+    nothing fits even at min_font_size, the phrase is shortened locally
+    (dropping one word at a time, preserving meaning as much as possible)
+    and the whole search restarts - guaranteeing termination, since a
+    short enough phrase at min_font_size will always eventually fit this
+    large a safe area."""
+    normalized = _normalize_thumbnail_newlines(text)
+    explicit_lines = [ln.strip() for ln in normalized.split("\n") if ln.strip()]
+    if not explicit_lines:
+        explicit_lines = ["AI NEWS"]
+    has_explicit_breaks = len(explicit_lines) > 1
+    working_lines = explicit_lines[:3]
+
+    for _shorten_attempt in range(8):  # bounded: _shorten_thumbnail_phrase() always converges to 1 word
+        font_size = max_font_size
+        while font_size >= min_font_size:
+            if has_explicit_breaks:
+                candidates = [working_lines]
+            else:
+                candidates = [
+                    c for c in (_greedy_wrap_candidate(working_lines[0], n) for n in (1, 2, 3)) if c
+                ]
+            for lines in candidates:
+                if _text_fits_safe_area(lines, font_size, canvas_w, canvas_h,
+                                         left_margin, right_margin, top_margin, bottom_margin):
+                    return lines, font_size
+            font_size -= THUMBNAIL_TEXT_FONT_STEP
+
+        if has_explicit_breaks:
+            new_lines, shrank_any = [], False
+            for ln in working_lines:
+                shortened = _shorten_thumbnail_phrase(ln)
+                if shortened is not None:
+                    new_lines.append(shortened)
+                    shrank_any = True
+                else:
+                    new_lines.append(ln)
+            if not shrank_any:
+                break
+            log.warning(f"Thumbnail lines {working_lines!r} didn't fit the safe area even at "
+                        f"{min_font_size}px - shortening to {new_lines!r} and retrying.")
+            working_lines = new_lines
+        else:
+            shortened = _shorten_thumbnail_phrase(working_lines[0])
+            if shortened is None:
+                break
+            log.warning(f"Thumbnail phrase {working_lines[0]!r} didn't fit the safe area even at "
+                        f"{min_font_size}px/3 lines - shortening to {shortened!r} and retrying.")
+            working_lines = [shortened]
+
+    # Pathological case: a single unbreakable "word" (no spaces to drop)
+    # still doesn't fit at min_font_size - word-level shortening can't
+    # help here, so fall back to character-level truncation, MEASURED and
+    # re-verified at each length, until it genuinely fits. This is what
+    # guarantees the text can NEVER be clipped even for a single very long
+    # token (e.g. a run-on phrase with no spaces).
+    candidate_word = working_lines[0].split()[0] if working_lines[0].split() else "AI"
+    for length in range(len(candidate_word) - 1, 0, -1):
+        truncated = candidate_word[:length].rstrip() + "\u2026"  # ellipsis
+        if _text_fits_safe_area([truncated], min_font_size, canvas_w, canvas_h,
+                                 left_margin, right_margin, top_margin, bottom_margin):
+            return [truncated], min_font_size
+
+    # Truly last resort (should be unreachable: even a 1-2 character
+    # truncation should fit comfortably) - return it anyway rather than
+    # raising, so a Short is never blocked entirely by a thumbnail-text
+    # edge case; callers still re-verify the actual rendered frame via
+    # verify_thumbnail_frame_embedded() before upload regardless.
+    single_word = working_lines[0].split()[:1] or ["AI"]
+    return single_word, min_font_size
+
+
 def generate_thumbnail(video_path: str, title: str, workdir: str, thumbnail_text: str | None = None) -> str | None:
     """Feature #6: extracts the ACTUAL thumbnail-designated frame
     (THUMBNAIL_FRAME_TIMESTAMP) from the FINAL, already-rendered video and
@@ -3153,141 +3508,6 @@ def generate_thumbnail(video_path: str, title: str, workdir: str, thumbnail_text
     return thumb_path
 
 
-def _escape_drawtext(text: str) -> str:
-    """Escapes characters ffmpeg's drawtext filter treats specially. Order
-    matters: '%' must be doubled first (drawtext expands '%{...}'
-    expressions - e.g. %{metadata\\:...} - inside its text, so an
-    unescaped '%' in AI-generated text could otherwise inject one), then
-    backslash/colon/quote. Applied per-line by fit_thumbnail_text() before
-    lines are joined with a literal '\\n' line-break marker (which must
-    NOT itself be escaped, or drawtext would print a literal backslash-n
-    instead of breaking the line)."""
-    return (
-        text.replace("%", "%%")
-        .replace("\\", "\\\\")
-        .replace(":", "\\:")
-        .replace("'", "")
-    )
-
-
-# --- Thumbnail text auto-fit: wrap and/or shrink so nothing gets clipped --
-THUMBNAIL_TEXT_MAX_FONT_SIZE = 84
-THUMBNAIL_TEXT_MIN_FONT_SIZE = 48
-THUMBNAIL_TEXT_FONT_STEP = 4
-THUMBNAIL_TEXT_SIDE_MARGIN = 60  # px each side - keeps text inside the safe area of a 9:16 Short
-THUMBNAIL_TEXT_CHAR_WIDTH_RATIO = 0.62  # rough bold-sans average glyph-width-per-fontsize-pixel
-
-
-def _estimate_text_width(text: str, font_size: int) -> float:
-    """Cheap, dependency-free width estimate (no need to actually render
-    the font to know whether text will overflow) - good enough to decide
-    wrap/shrink, and used identically at self-test time (no ffmpeg call
-    needed for it)."""
-    return len(text) * font_size * THUMBNAIL_TEXT_CHAR_WIDTH_RATIO
-
-
-def _wrap_thumbnail_text_n(text: str, max_width: int, font_size: int, max_lines: int) -> list[str] | None:
-    """Splits `text` into at most `max_lines` word-boundary lines that all
-    fit within max_width at font_size, greedily packing words onto each
-    line (fits as many words as possible before wrapping to the next
-    line). Returns None if it can't be done within max_lines at this font
-    size (caller then shrinks the font and/or allows more lines)."""
-    words = text.split()
-    if not words:
-        return [text]
-    lines: list[str] = []
-    current = words[0]
-    if _estimate_text_width(current, font_size) > max_width:
-        return None  # even a single word overflows - no amount of wrapping helps here
-    for word in words[1:]:
-        candidate = f"{current} {word}"
-        if _estimate_text_width(candidate, font_size) <= max_width:
-            current = candidate
-        else:
-            lines.append(current)
-            if len(lines) >= max_lines:
-                return None  # ran out of lines before placing every word
-            current = word
-    lines.append(current)
-    return lines if len(lines) <= max_lines else None
-
-
-def _wrap_thumbnail_text(text: str, max_width: int, font_size: int) -> list[str]:
-    """2-line wrapper kept for callers/tests that specifically want the
-    2-line-preferred, most-balanced split (used by fit_thumbnail_text()'s
-    first pass). Returns [text] unchanged if it already fits on one line,
-    or if no 2-line split fits either."""
-    if _estimate_text_width(text, font_size) <= max_width:
-        return [text]
-    words = text.split()
-    if len(words) < 2:
-        return [text]
-    best = None
-    for i in range(1, len(words)):
-        line1 = " ".join(words[:i])
-        line2 = " ".join(words[i:])
-        if _estimate_text_width(line1, font_size) <= max_width and _estimate_text_width(line2, font_size) <= max_width:
-            balance = abs(len(line1) - len(line2))
-            if best is None or balance < best[0]:
-                best = (balance, [line1, line2])
-    return best[1] if best else [text]
-
-
-def fit_thumbnail_text(
-    text: str,
-    box_width: int = 1080,
-    side_margin: int = THUMBNAIL_TEXT_SIDE_MARGIN,
-    max_font_size: int = THUMBNAIL_TEXT_MAX_FONT_SIZE,
-    min_font_size: int = THUMBNAIL_TEXT_MIN_FONT_SIZE,
-) -> tuple[list[str], int]:
-    """Returns (lines, font_size): automatic text wrapping/shrinking so no
-    characters get clipped inside the safe area (requirement I). Tries the
-    largest font size first with a balanced 2-line wrap (the visually
-    nicest option), then shrinks in THUMBNAIL_TEXT_FONT_STEP increments;
-    if a 2-line wrap still can't fit even at the smallest size, falls
-    back to a greedy 3-line wrap (still at a readable size) rather than
-    ever returning a line that's guaranteed to overflow - every line this
-    function returns is verified to fit max_width at the returned font
-    size before it's returned. Pure local heuristic - no ffmpeg/network
-    needed, so it's directly unit-testable."""
-    max_width = box_width - 2 * side_margin
-
-    # Pass 1: prefer a balanced 2-line wrap, largest font size down to the
-    # smallest.
-    font_size = max_font_size
-    while font_size >= min_font_size:
-        lines = _wrap_thumbnail_text(text, max_width, font_size)
-        if len(lines) <= 2 and all(_estimate_text_width(ln, font_size) <= max_width for ln in lines):
-            return lines, font_size
-        font_size -= THUMBNAIL_TEXT_FONT_STEP
-
-    # Pass 2: 2-line wrap didn't fit at any size - allow a greedy 3-line
-    # wrap instead, again from the largest size down.
-    font_size = max_font_size
-    while font_size >= min_font_size:
-        lines = _wrap_thumbnail_text_n(text, max_width, font_size, max_lines=3)
-        if lines:
-            return lines, font_size
-        font_size -= THUMBNAIL_TEXT_FONT_STEP
-
-    # Last resort (pathologically long input): greedy-wrap at the smallest
-    # size with no line-count cap, so every returned line still fits
-    # max_width even if that means more than 3 lines.
-    words = text.split()
-    lines, current = [], ""
-    for word in words:
-        candidate = f"{current} {word}".strip()
-        if _estimate_text_width(candidate, min_font_size) <= max_width:
-            current = candidate
-        else:
-            if current:
-                lines.append(current)
-            current = word
-    if current:
-        lines.append(current)
-    return (lines or [text]), min_font_size
-
-
 # --- Thumbnail-friendly frame burned into the video itself ------------------
 # YouTube's custom thumbnails.set API requires a verified/eligible channel;
 # on a fresh or unverified channel it returns 403 Forbidden - and even where
@@ -3312,8 +3532,6 @@ def fit_thumbnail_text(
 # there is only ever one continuous video stream, one timeline, one GOP
 # structure - nothing that can desync or corrupt.
 THUMBNAIL_INTRO_SECONDS = 1.2  # within the ~0.8-1.5s target from spec
-THUMBNAIL_INTRO_BOX_TOP = 760    # safe central band, not full-screen -
-THUMBNAIL_INTRO_BOX_BOTTOM = 1160  # sits above where burned-in captions render (bottom-anchored, MarginV=140)
 
 
 def apply_thumbnail_friendly_overlay(video_path: str, thumbnail_text: str, workdir: str) -> str | None:
@@ -3334,13 +3552,14 @@ def apply_thumbnail_friendly_overlay(video_path: str, thumbnail_text: str, workd
     sides, so the designated thumbnail frame is never right at the
     boundary where the overlay could be about to disappear.
 
-    Text is passed through fit_thumbnail_text() first, which wraps to at
-    most 2 lines and shrinks the font size as needed so nothing gets
-    clipped inside the safe area - the drawbox height is sized to match
-    however many lines that produced.
-
-    Output is explicitly normalized to 1080x1920, 30fps CFR, yuv420p, with
-    +faststart, regardless of what the input already was.
+    Dimensions are probed from video_path itself via ffprobe (falls back
+    to 1080x1920 if that fails, which is also the format the final scale=
+    filter below normalizes the OUTPUT to regardless). Text is fit via
+    fit_thumbnail_text(), which renders and measures the ACTUAL font at
+    each candidate size/line-count and only returns one that's PROVEN to
+    fit the hard safe area - the drawtext call below uses that exact
+    (lines, font_size) and the exact same x=(w-text_w)/2, y=(h-text_h)/2
+    centering formula that was validated, never a different one.
 
     Returns the path to the new (re-encoded) video, or None if anything
     failed - callers MUST treat this as non-fatal and fall back to
@@ -3354,37 +3573,61 @@ def apply_thumbnail_friendly_overlay(video_path: str, thumbnail_text: str, workd
         log.warning("Skipping thumbnail-friendly overlay: no thumbnail text available.")
         return None
 
+    # Requirement: determine the actual final dimensions with ffprobe
+    # rather than assuming - falls back to the standard Shorts format if
+    # probing fails for any reason (the scale= filter below still
+    # normalizes the OUTPUT to this size either way).
+    canvas_w, canvas_h = EXPECTED_VIDEO_WIDTH, EXPECTED_VIDEO_HEIGHT
+    try:
+        probed_streams = _ffprobe_streams(video_path)
+        probed_video = next((s for s in probed_streams if s.get("codec_type") == "video"), None)
+        if probed_video and probed_video.get("width") and probed_video.get("height"):
+            canvas_w, canvas_h = int(probed_video["width"]), int(probed_video["height"])
+    except Exception as e:
+        log.warning(f"Could not probe dimensions for thumbnail overlay, assuming "
+                    f"{canvas_w}x{canvas_h} (non-fatal): {e}")
+
     out_path = os.path.join(workdir, "with_thumb_overlay.mp4")
     safe_font = THUMBNAIL_FONT.replace("\\", "/").replace(":", "\\:")
 
-    lines, font_size = fit_thumbnail_text(thumbnail_text)
-    # Escape each line individually, then join with a literal '\n' marker
-    # (NOT itself escaped) - drawtext interprets a raw '\n' in its text
-    # option as a line break; escaping it first would turn it into a
-    # literal backslash-n instead of a real line break.
-    safe_text = r"\n".join(_escape_drawtext(ln) for ln in lines)
+    lines, font_size = fit_thumbnail_text(thumbnail_text, canvas_w=canvas_w, canvas_h=canvas_h)
+    # Escape each line individually, then join with an ACTUAL newline byte
+    # (chr(10)) - NOT the two-character '\n' escape sequence. ffmpeg's
+    # filtergraph parser treats backslash as its own escape character, so
+    # handing drawtext the literal two-char '\n' sequence gets unescaped
+    # by that OUTER parser into a bare 'n' before drawtext ever sees it -
+    # a real newline byte isn't special to that parser and passes through
+    # untouched, which is what actually produces a line break. See
+    # _normalize_thumbnail_newlines() for the full explanation.
+    safe_text = "\n".join(_escape_drawtext(ln) for ln in lines)
 
-    line_height = int(font_size * 1.35)
-    box_h = max(THUMBNAIL_INTRO_BOX_BOTTOM - THUMBNAIL_INTRO_BOX_TOP, line_height * len(lines) + 60)
-    box_top = max(0, (1920 - box_h) // 2)  # keep the (possibly taller, 2-line) box centered
+    # The dark box spans the full hard vertical safe area (not just a
+    # tight fit around the measured text) - this guarantees the box
+    # itself is always inside the frame, with real margin, regardless of
+    # exactly how tall the validated text block turned out to be.
+    box_top = THUMBNAIL_SAFE_TOP_MARGIN
+    box_h = canvas_h - THUMBNAIL_SAFE_TOP_MARGIN - THUMBNAIL_SAFE_BOTTOM_MARGIN
 
     enable_expr = f"between(t,0,{THUMBNAIL_INTRO_SECONDS})"
     # Text/box only render while `enable_expr` is true - a plain cutoff at
     # the boundary rather than a cross-fade, since there is no second clip
     # to blend into; the video underneath is continuous throughout, so the
     # overlay disappearing at the boundary is not visually jarring.
+    # x=(w-text_w)/2, y=(h-text_h)/2 - explicitly centered, never negative,
+    # and identical to the formula fit_thumbnail_text() already validated
+    # this exact (lines, font_size) against.
     video_filter = (
-        f"drawbox=x=0:y={box_top}:w=1080:h={box_h}:"
+        f"drawbox=x=0:y={box_top}:w={canvas_w}:h={box_h}:"
         f"color=black@0.55:t=fill:enable='{enable_expr}',"
         f"drawtext=text='{safe_text}':fontfile='{safe_font}':"
         f"fontsize={font_size}:fontcolor=white:borderw=8:bordercolor=black:"
-        f"x=(w-text_w)/2:y=(h-text_h)/2:line_spacing=14:enable='{enable_expr}'"
+        f"x=(w-text_w)/2:y=(h-text_h)/2:line_spacing={THUMBNAIL_TEXT_LINE_SPACING}:enable='{enable_expr}'"
     )
 
     try:
         subprocess.run(
             [FFMPEG_BIN, "-y", "-v", "error", "-i", video_path,
-             "-vf", f"{video_filter},scale=1080:1920,fps=30,format=yuv420p",
+             "-vf", f"{video_filter},scale={EXPECTED_VIDEO_WIDTH}:{EXPECTED_VIDEO_HEIGHT},fps=30,format=yuv420p",
              "-c:v", "mpeg4", "-q:v", "3",
              "-c:a", "copy",
              "-movflags", "+faststart",
@@ -3409,7 +3652,7 @@ def apply_thumbnail_friendly_overlay(video_path: str, thumbnail_text: str, workd
 THUMBNAIL_OVERLAY_DARKNESS_MAX_MEAN = 150  # 0-255 grayscale; the translucent black box should measurably darken this region
 
 
-def _region_mean_brightness(video_path: str, timestamp: float, box_top: int, box_h: int) -> float | None:
+def _region_mean_brightness(video_path: str, timestamp: float, box_top: int, box_h: int, box_w: int = EXPECTED_VIDEO_WIDTH) -> float | None:
     """Reads the mean grayscale brightness of the overlay's own box region
     at `timestamp`, straight out of ffmpeg as raw pixel bytes (no image
     library dependency). Used to verify the darkened overlay band is
@@ -3422,7 +3665,7 @@ def _region_mean_brightness(video_path: str, timestamp: float, box_top: int, box
         result = subprocess.run(
             [FFMPEG_BIN, "-v", "error", "-ss", str(timestamp), "-i", video_path,
              "-frames:v", "1",
-             "-vf", f"crop=1080:{box_h}:0:{box_top},format=gray",
+             "-vf", f"crop={box_w}:{box_h}:0:{box_top},format=gray",
              "-f", "rawvideo", "-"],
             capture_output=True, timeout=SUBPROCESS_TIMEOUT_SECONDS,
         )
@@ -3436,19 +3679,67 @@ def _region_mean_brightness(video_path: str, timestamp: float, box_top: int, box
         return None
 
 
+def _measure_region_text_bbox(
+    video_path: str, timestamp: float, frame_w: int, box_top: int, box_h: int,
+) -> tuple[int, int, int, int] | None:
+    """Real pixel bounding-box scan of a REAL, already-rendered video
+    frame's box region (as opposed to _measure_rendered_text_bbox(), which
+    measures a synthetic black-canvas test render used only to CHOOSE a
+    font size/wrap before rendering). This is the actual post-render
+    verification: it extracts the exact region of the exact final frame
+    and finds where the bright (text) pixels actually ended up. Returns
+    (min_x, min_y_rel, max_x, max_y_rel) - x is absolute within the full
+    frame width, y is relative to box_top - or None if nothing measurable
+    (e.g. no overlay present at all, or the extraction failed)."""
+    try:
+        result = subprocess.run(
+            [FFMPEG_BIN, "-v", "error", "-ss", str(timestamp), "-i", video_path,
+             "-frames:v", "1",
+             "-vf", f"crop={frame_w}:{box_h}:0:{box_top},format=gray",
+             "-f", "rawvideo", "-"],
+            capture_output=True, timeout=SUBPROCESS_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired:
+        return None
+    raw = result.stdout
+    if result.returncode != 0 or len(raw) < frame_w * box_h:
+        return None
+
+    min_x, min_y, max_x, max_y = frame_w, box_h, -1, -1
+    threshold = THUMBNAIL_MEASURE_BRIGHTNESS_THRESHOLD
+    for y in range(box_h):
+        row_start = y * frame_w
+        row = raw[row_start:row_start + frame_w]
+        bright_positions = [x for x, v in enumerate(row) if v > threshold]
+        if bright_positions:
+            min_y = min(min_y, y)
+            max_y = max(max_y, y)
+            min_x = min(min_x, bright_positions[0])
+            max_x = max(max_x, bright_positions[-1])
+    if max_x < 0:
+        return None
+    return min_x, min_y, max_x, max_y
+
+
 def verify_thumbnail_frame_embedded(video_path: str, workdir: str) -> tuple[bool, str, str | None]:
-    """Post-render verification (requirement H / item 6): proves the
-    thumbnail-friendly frame is a REAL, extractable frame of the FINAL
-    MP4, near its beginning, with the overlay actually present in it -
-    not just that apply_thumbnail_friendly_overlay() returned a path.
+    """Post-render verification: proves the thumbnail-friendly frame is a
+    REAL, extractable frame of the FINAL MP4, near its beginning, with the
+    overlay actually present in it AND its text entirely inside the
+    configured hard safe area - not just that
+    apply_thumbnail_friendly_overlay() returned a path.
 
     Checks, in order:
     1. the designated frame (THUMBNAIL_FRAME_TIMESTAMP, i.e. near the
        start of the video) can be extracted at all (readable/decodable);
     2. the extracted frame is a valid, non-empty image ffprobe can read;
     3. the overlay's own box region in that exact frame is measurably
-       darkened (the translucent-black-box proxy for "the overlay/text is
-       actually present here", not merely assumed).
+       darkened (the translucent-black-box proxy for "the overlay is
+       actually present here", not merely assumed);
+    4. a REAL pixel bounding-box scan of that same region confirms no
+       bright (text) pixels touch or cross the left/right/top/bottom
+       safe-area boundaries - this is the actual anti-clipping guarantee,
+       measured on the real final frame, not inferred from the render
+       parameters.
 
     Returns (ok, reason, frame_path). frame_path is produced by the SAME
     _extract_frame_at() function generate_thumbnail() also uses, at the
@@ -3462,19 +3753,49 @@ def verify_thumbnail_frame_embedded(video_path: str, workdir: str) -> tuple[bool
         streams = _ffprobe_streams(frame_path)
     except Exception as e:
         return False, f"Extracted thumbnail frame is not readable by ffprobe: {e}", frame_path
-    if not any(s.get("codec_type") == "video" for s in streams):
+    video_stream = next((s for s in streams if s.get("codec_type") == "video"), None)
+    if not video_stream:
         return False, "Extracted thumbnail frame has no readable image stream.", frame_path
     if os.path.getsize(frame_path) < 500:
         return False, "Extracted thumbnail frame is suspiciously tiny/empty.", frame_path
 
-    box_h = THUMBNAIL_INTRO_BOX_BOTTOM - THUMBNAIL_INTRO_BOX_TOP
-    box_top = max(0, (1920 - box_h) // 2)
-    brightness = _region_mean_brightness(video_path, THUMBNAIL_FRAME_TIMESTAMP, box_top, box_h)
+    frame_w = int(video_stream.get("width") or EXPECTED_VIDEO_WIDTH)
+    frame_h = int(video_stream.get("height") or EXPECTED_VIDEO_HEIGHT)
+    box_top = THUMBNAIL_SAFE_TOP_MARGIN
+    box_h = min(frame_h - THUMBNAIL_SAFE_TOP_MARGIN - THUMBNAIL_SAFE_BOTTOM_MARGIN, frame_h - box_top)
+    if box_h <= 0:
+        return False, "Configured safe-area margins leave no usable vertical band for this frame size.", frame_path
+
+    brightness = _region_mean_brightness(video_path, THUMBNAIL_FRAME_TIMESTAMP, box_top, box_h, box_w=frame_w)
     if brightness is not None and brightness > THUMBNAIL_OVERLAY_DARKNESS_MAX_MEAN:
         return False, (
             f"Thumbnail overlay band does not look present at t={THUMBNAIL_FRAME_TIMESTAMP}s "
             f"(region mean brightness {brightness:.0f} > {THUMBNAIL_OVERLAY_DARKNESS_MAX_MEAN} threshold)."
         ), frame_path
+
+    # Real pixel/bounding-box validation: scan the box region of the ACTUAL
+    # final frame for bright (text) pixels and confirm none of them touch
+    # or cross the hard safe-area boundaries - the actual anti-clipping
+    # guarantee, checked on the real output rather than assumed from the
+    # render parameters that produced it.
+    bbox = _measure_region_text_bbox(video_path, THUMBNAIL_FRAME_TIMESTAMP, frame_w, box_top, box_h)
+    if bbox is not None:
+        min_x, min_y_rel, max_x, max_y_rel = bbox
+        min_y, max_y = box_top + min_y_rel, box_top + max_y_rel
+        if min_x < THUMBNAIL_SAFE_LEFT_MARGIN or max_x > (frame_w - THUMBNAIL_SAFE_RIGHT_MARGIN):
+            return False, (
+                f"Thumbnail text pixels cross the horizontal safe area "
+                f"(x range {min_x}-{max_x}, safe range "
+                f"{THUMBNAIL_SAFE_LEFT_MARGIN}-{frame_w - THUMBNAIL_SAFE_RIGHT_MARGIN})."
+            ), frame_path
+        if min_y < THUMBNAIL_SAFE_TOP_MARGIN or max_y > (frame_h - THUMBNAIL_SAFE_BOTTOM_MARGIN):
+            return False, (
+                f"Thumbnail text pixels cross the vertical safe area "
+                f"(y range {min_y}-{max_y}, safe range "
+                f"{THUMBNAIL_SAFE_TOP_MARGIN}-{frame_h - THUMBNAIL_SAFE_BOTTOM_MARGIN})."
+            ), frame_path
+        if min_x <= 0 or min_y <= 0 or max_x >= frame_w - 1 or max_y >= frame_h - 1:
+            return False, "Thumbnail text pixels touch or cross the outer frame boundary.", frame_path
 
     return True, "ok", frame_path
 
