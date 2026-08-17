@@ -618,23 +618,44 @@ def get_performance_insights(max_videos: int = 100) -> dict:
         return empty
 
 
-
+def record_failed_run(slot_index: int, topic: str, reason: str) -> None:
     """Appends a record of a failed Short so failures are visible/auditable
     without stopping the rest of the day's run. Bounded size, oldest
-    entries dropped first, same pattern as the other history files."""
-    runs = _load_json(FAILED_RUNS_FILE, [])
-    if not isinstance(runs, list):
+    entries dropped first, same pattern as the other history files.
+
+    Regression fix: this function previously existed as unreachable dead
+    code accidentally left INSIDE get_performance_insights() (missing its
+    own `def` line), which is why `record_failed_run` was undefined at
+    call time and crashed fail() with a NameError. Restored here as the
+    real top-level function, using the same FAILED_RUNS_FILE this was
+    always meant to write to - no new/competing failure-history system.
+
+    This function must never raise past its caller: fail() already wraps
+    this call in its own try/except (defense in depth), but every step
+    here is also individually guarded so a corrupt failed_runs.json or a
+    disk-write error can never mask the original failure being recorded.
+    """
+    try:
+        runs = _load_json(FAILED_RUNS_FILE, [])
+        if not isinstance(runs, list):
+            runs = []
+    except Exception as e:
+        log.warning(f"record_failed_run(): failed to load {FAILED_RUNS_FILE}, starting fresh (non-fatal): {e}")
         runs = []
-    runs.append({
-        "date": str(date.today()),
-        "slot": SHORT_SLOT or slot_index + 1,
-        "slot_index": slot_index,
-        "topic": topic,
-        "reason": reason[:500],
-        "timestamp": time.time(),
-    })
-    runs = runs[-FAILED_RUNS_MAX_ENTRIES:]
-    _save_json(FAILED_RUNS_FILE, runs)
+
+    try:
+        runs.append({
+            "date": str(date.today()),
+            "slot": SHORT_SLOT or slot_index + 1,
+            "slot_index": slot_index,
+            "topic": topic,
+            "reason": (reason or "")[:500],
+            "timestamp": time.time(),
+        })
+        runs = runs[-FAILED_RUNS_MAX_ENTRIES:]
+        _save_json(FAILED_RUNS_FILE, runs)
+    except Exception as e:
+        log.warning(f"record_failed_run(): failed to write {FAILED_RUNS_FILE} (non-fatal): {e}")
 
 
 def _script_cache_key(slot_index: int) -> str:
@@ -807,6 +828,14 @@ class GeminiDailyQuotaExhausted(RuntimeError):
     run immediately instead of burning more time/requests on retries."""
 
 
+# Set once, the first time generate_content_with_retry() sees the daily
+# quota is exhausted. Downstream callers that would otherwise spend an
+# extra (doomed) Gemini call - e.g. fetch_latest_ai_topic() as part of
+# picking a fallback topic - check this first and skip straight to a
+# local, network/quota-free candidate instead of calling Gemini again.
+_gemini_quota_exhausted_today = False
+
+
 def _is_daily_quota_error(msg: str) -> bool:
     """Best-effort check for whether a 429 is the per-DAY free-tier quota
     (e.g. 'generate_content_free_tier_requests', 'PerDay') rather than the
@@ -856,7 +885,7 @@ def generate_content_with_retry(**kwargs):
       existing callers' own try/except and QC-retry logic still behaves
       as before.
     """
-    global _last_gemini_call_at, GEMINI_RETRY_COUNT
+    global _last_gemini_call_at, GEMINI_RETRY_COUNT, _gemini_quota_exhausted_today
 
     last_error = None
     max_attempts = len(GEMINI_RATE_LIMIT_BACKOFF_SECONDS) + 1  # 1 first try + 4 backoff retries
@@ -878,6 +907,7 @@ def generate_content_with_retry(**kwargs):
                 raise  # real/permanent error - no point retrying
 
             if ("429" in msg or "resource_exhausted" in msg.lower()) and _is_daily_quota_error(msg):
+                _gemini_quota_exhausted_today = True
                 log.error(f"Gemini free-tier DAILY quota is exhausted - will not keep retrying: {msg[:300]}")
                 raise GeminiDailyQuotaExhausted(
                     "Gemini free-tier daily request quota is exhausted for this "
@@ -1153,7 +1183,15 @@ def _score_trending_ai_topics_uncached() -> list[str]:
 
     def bump(text: str, weight: int = 1):
         text = text.strip()
-        if len(text) < 6:
+        # Bug fix: a bare short keyword (e.g. a single Google Trends
+        # "related query" like "Airfoil") used to pass this check and could
+        # outrank real story titles because Trends hits are weighted
+        # highest (weight=3) - producing a nonsense final topic like
+        # "Today's trending AI story: Airfoil" with zero context. Require
+        # something that actually reads as a story/phrase (2+ words, 15+
+        # characters) rather than a lone keyword; full Reddit/HN titles
+        # naturally clear this bar, isolated Trends keywords mostly don't.
+        if len(text) < 15 or len(text.split()) < 2:
             return
         candidates[text] = candidates.get(text, 0) + weight
 
@@ -1747,6 +1785,31 @@ def _fetch_latest_ai_topic_uncached() -> str | None:
     return None
 
 
+def _local_fallback_topic(avoid_topics: list[str], recent_used: list[str], calendar_topic: str) -> str:
+    """Deterministic, local, network/quota-free fallback candidate pool.
+
+    Regression fix: previously, when both the trending-topic sources and
+    the Gemini live-news call came up empty (e.g. Gemini's daily quota is
+    exhausted, so fetch_latest_ai_topic() always fails), every slot fell
+    back to the exact same `calendar_topic` for the day - since day_key
+    only changes once per calendar day, slots 1/2/3 all got the identical
+    generic string (e.g. "A brand-new AI model that just launched and
+    what makes it different") in the same daily plan.
+
+    This walks the existing 30-day MONTH_CALENDAR (today's entry first,
+    then the rest in order) and returns the first one not already used
+    today or recently - no extra Gemini/network calls, so it still works
+    with Gemini quota = 0. Only if literally every one of the 30 calendar
+    topics is already used today/recently does it fall back to repeating
+    calendar_topic (genuinely nothing local left to offer)."""
+    seen = set(avoid_topics) | set(recent_used)
+    candidates = [calendar_topic] + [t for t in MONTH_CALENDAR.values() if t != calendar_topic]
+    for candidate in candidates:
+        if candidate not in seen:
+            return candidate
+    return calendar_topic
+
+
 def get_todays_topic(
     top_topics: list[str] | None = None,
     avoid_topics: list[str] | None = None,
@@ -1792,13 +1855,23 @@ def get_todays_topic(
             return f"A fresh angle on this topic that performed well before: {best}"
 
         # Feature #3: real trend scoring across Google Trends/Reddit/HN,
-        # given a real chance to win out over the static calendar.
+        # given a real chance to win out over the static calendar. This is
+        # free/no-key/no-quota (pytrends + public Reddit/HN JSON), so it's
+        # still worth trying even when Gemini's own quota is exhausted.
         trending = score_trending_ai_topics()
         if trending and random.random() < 0.5:
             return f"Today's trending AI story: {random.choice(trending[:5])}"
 
-        live_topic = fetch_latest_ai_topic()
-        return live_topic or calendar_topic
+        # fetch_latest_ai_topic() makes a real (quota-consuming) Gemini
+        # call. Once today's daily quota is known exhausted, calling it
+        # again is guaranteed to fail (or, worse, burn another retry cycle
+        # before failing) - so skip straight to the local, deterministic,
+        # quota-free fallback pool instead of calling Gemini more.
+        if not _gemini_quota_exhausted_today:
+            live_topic = fetch_latest_ai_topic()
+            if live_topic:
+                return live_topic
+        return _local_fallback_topic(avoid_topics, recent_used, calendar_topic)
 
     # Feature #10 + #14: keep re-rolling (bounded) past saturated,
     # near-duplicate, or already-picked-today topics rather than
@@ -5241,11 +5314,29 @@ def produce_and_publish_short(
     os.makedirs(workdir, exist_ok=True)
 
     def fail(message: str):
+        # The original failure (`message`) is always what gets logged and
+        # reported, no matter what happens below - failure-recording is a
+        # best-effort side-channel, never allowed to become the reported
+        # error itself (this is exactly how a plain NameError inside here
+        # used to take down the whole daily run - see record_failed_run()).
         slog(slot_index, "Failed", message, level="error")
-        notify_telegram(f"❌ Shorts autopilot failed ({date.today()}, short {slot_index + 1}): {message}")
-        record_failed_run(slot_index, topic, message)
-        if not KEEP_FAILED_WORKDIRS:
-            _safe_rmtree(workdir)
+        try:
+            notify_telegram(f"❌ Shorts autopilot failed ({date.today()}, short {slot_index + 1}): {message}")
+        except Exception as e:
+            log.warning(f"[Short {slot_index + 1}] Failed to send Telegram failure notification (non-fatal): {e}")
+        try:
+            record_failed_run(slot_index, topic, message)
+            slog(slot_index, "Failed", "Failure recorded successfully.")
+        except Exception as e:
+            log.error(
+                f"[Short {slot_index + 1}] record_failed_run() itself failed (non-fatal - "
+                f"the original failure above is still what gets reported): {e}"
+            )
+        try:
+            if not KEEP_FAILED_WORKDIRS:
+                _safe_rmtree(workdir)
+        except Exception as e:
+            log.warning(f"[Short {slot_index + 1}] Failed to clean up workdir {workdir} (non-fatal): {e}")
 
     title = alt_titles = tags = lines = queries = hook_type = caption = pinned_comment = cta_style = None
     thumbnail_text = None
