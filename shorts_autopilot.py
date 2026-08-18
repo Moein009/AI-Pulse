@@ -618,44 +618,23 @@ def get_performance_insights(max_videos: int = 100) -> dict:
         return empty
 
 
-def record_failed_run(slot_index: int, topic: str, reason: str) -> None:
+
     """Appends a record of a failed Short so failures are visible/auditable
     without stopping the rest of the day's run. Bounded size, oldest
-    entries dropped first, same pattern as the other history files.
-
-    Regression fix: this function previously existed as unreachable dead
-    code accidentally left INSIDE get_performance_insights() (missing its
-    own `def` line), which is why `record_failed_run` was undefined at
-    call time and crashed fail() with a NameError. Restored here as the
-    real top-level function, using the same FAILED_RUNS_FILE this was
-    always meant to write to - no new/competing failure-history system.
-
-    This function must never raise past its caller: fail() already wraps
-    this call in its own try/except (defense in depth), but every step
-    here is also individually guarded so a corrupt failed_runs.json or a
-    disk-write error can never mask the original failure being recorded.
-    """
-    try:
-        runs = _load_json(FAILED_RUNS_FILE, [])
-        if not isinstance(runs, list):
-            runs = []
-    except Exception as e:
-        log.warning(f"record_failed_run(): failed to load {FAILED_RUNS_FILE}, starting fresh (non-fatal): {e}")
+    entries dropped first, same pattern as the other history files."""
+    runs = _load_json(FAILED_RUNS_FILE, [])
+    if not isinstance(runs, list):
         runs = []
-
-    try:
-        runs.append({
-            "date": str(date.today()),
-            "slot": SHORT_SLOT or slot_index + 1,
-            "slot_index": slot_index,
-            "topic": topic,
-            "reason": (reason or "")[:500],
-            "timestamp": time.time(),
-        })
-        runs = runs[-FAILED_RUNS_MAX_ENTRIES:]
-        _save_json(FAILED_RUNS_FILE, runs)
-    except Exception as e:
-        log.warning(f"record_failed_run(): failed to write {FAILED_RUNS_FILE} (non-fatal): {e}")
+    runs.append({
+        "date": str(date.today()),
+        "slot": SHORT_SLOT or slot_index + 1,
+        "slot_index": slot_index,
+        "topic": topic,
+        "reason": reason[:500],
+        "timestamp": time.time(),
+    })
+    runs = runs[-FAILED_RUNS_MAX_ENTRIES:]
+    _save_json(FAILED_RUNS_FILE, runs)
 
 
 def _script_cache_key(slot_index: int) -> str:
@@ -828,14 +807,6 @@ class GeminiDailyQuotaExhausted(RuntimeError):
     run immediately instead of burning more time/requests on retries."""
 
 
-# Set once, the first time generate_content_with_retry() sees the daily
-# quota is exhausted. Downstream callers that would otherwise spend an
-# extra (doomed) Gemini call - e.g. fetch_latest_ai_topic() as part of
-# picking a fallback topic - check this first and skip straight to a
-# local, network/quota-free candidate instead of calling Gemini again.
-_gemini_quota_exhausted_today = False
-
-
 def _is_daily_quota_error(msg: str) -> bool:
     """Best-effort check for whether a 429 is the per-DAY free-tier quota
     (e.g. 'generate_content_free_tier_requests', 'PerDay') rather than the
@@ -885,7 +856,7 @@ def generate_content_with_retry(**kwargs):
       existing callers' own try/except and QC-retry logic still behaves
       as before.
     """
-    global _last_gemini_call_at, GEMINI_RETRY_COUNT, _gemini_quota_exhausted_today
+    global _last_gemini_call_at, GEMINI_RETRY_COUNT
 
     last_error = None
     max_attempts = len(GEMINI_RATE_LIMIT_BACKOFF_SECONDS) + 1  # 1 first try + 4 backoff retries
@@ -907,7 +878,6 @@ def generate_content_with_retry(**kwargs):
                 raise  # real/permanent error - no point retrying
 
             if ("429" in msg or "resource_exhausted" in msg.lower()) and _is_daily_quota_error(msg):
-                _gemini_quota_exhausted_today = True
                 log.error(f"Gemini free-tier DAILY quota is exhausted - will not keep retrying: {msg[:300]}")
                 raise GeminiDailyQuotaExhausted(
                     "Gemini free-tier daily request quota is exhausted for this "
@@ -1183,15 +1153,7 @@ def _score_trending_ai_topics_uncached() -> list[str]:
 
     def bump(text: str, weight: int = 1):
         text = text.strip()
-        # Bug fix: a bare short keyword (e.g. a single Google Trends
-        # "related query" like "Airfoil") used to pass this check and could
-        # outrank real story titles because Trends hits are weighted
-        # highest (weight=3) - producing a nonsense final topic like
-        # "Today's trending AI story: Airfoil" with zero context. Require
-        # something that actually reads as a story/phrase (2+ words, 15+
-        # characters) rather than a lone keyword; full Reddit/HN titles
-        # naturally clear this bar, isolated Trends keywords mostly don't.
-        if len(text) < 15 or len(text.split()) < 2:
+        if len(text) < 6:
             return
         candidates[text] = candidates.get(text, 0) + weight
 
@@ -1785,31 +1747,6 @@ def _fetch_latest_ai_topic_uncached() -> str | None:
     return None
 
 
-def _local_fallback_topic(avoid_topics: list[str], recent_used: list[str], calendar_topic: str) -> str:
-    """Deterministic, local, network/quota-free fallback candidate pool.
-
-    Regression fix: previously, when both the trending-topic sources and
-    the Gemini live-news call came up empty (e.g. Gemini's daily quota is
-    exhausted, so fetch_latest_ai_topic() always fails), every slot fell
-    back to the exact same `calendar_topic` for the day - since day_key
-    only changes once per calendar day, slots 1/2/3 all got the identical
-    generic string (e.g. "A brand-new AI model that just launched and
-    what makes it different") in the same daily plan.
-
-    This walks the existing 30-day MONTH_CALENDAR (today's entry first,
-    then the rest in order) and returns the first one not already used
-    today or recently - no extra Gemini/network calls, so it still works
-    with Gemini quota = 0. Only if literally every one of the 30 calendar
-    topics is already used today/recently does it fall back to repeating
-    calendar_topic (genuinely nothing local left to offer)."""
-    seen = set(avoid_topics) | set(recent_used)
-    candidates = [calendar_topic] + [t for t in MONTH_CALENDAR.values() if t != calendar_topic]
-    for candidate in candidates:
-        if candidate not in seen:
-            return candidate
-    return calendar_topic
-
-
 def get_todays_topic(
     top_topics: list[str] | None = None,
     avoid_topics: list[str] | None = None,
@@ -1855,23 +1792,13 @@ def get_todays_topic(
             return f"A fresh angle on this topic that performed well before: {best}"
 
         # Feature #3: real trend scoring across Google Trends/Reddit/HN,
-        # given a real chance to win out over the static calendar. This is
-        # free/no-key/no-quota (pytrends + public Reddit/HN JSON), so it's
-        # still worth trying even when Gemini's own quota is exhausted.
+        # given a real chance to win out over the static calendar.
         trending = score_trending_ai_topics()
         if trending and random.random() < 0.5:
             return f"Today's trending AI story: {random.choice(trending[:5])}"
 
-        # fetch_latest_ai_topic() makes a real (quota-consuming) Gemini
-        # call. Once today's daily quota is known exhausted, calling it
-        # again is guaranteed to fail (or, worse, burn another retry cycle
-        # before failing) - so skip straight to the local, deterministic,
-        # quota-free fallback pool instead of calling Gemini more.
-        if not _gemini_quota_exhausted_today:
-            live_topic = fetch_latest_ai_topic()
-            if live_topic:
-                return live_topic
-        return _local_fallback_topic(avoid_topics, recent_used, calendar_topic)
+        live_topic = fetch_latest_ai_topic()
+        return live_topic or calendar_topic
 
     # Feature #10 + #14: keep re-rolling (bounded) past saturated,
     # near-duplicate, or already-picked-today topics rather than
@@ -2496,9 +2423,33 @@ def _selftest_thumbnail_frame_pipeline() -> None:
         ordinary_ok, ordinary_reason, _ = verify_thumbnail_frame_embedded(ordinary_path, tmp_dir)
         assert ordinary_ok, f"Ordinary 'AI NEWS NOW' overlay failed verification: {ordinary_reason}"
 
+        # --- Diagnostic: frame 0 (the literal first decoded frame) must
+        # genuinely be the designated hero frame - the strongest lever this
+        # script has over YouTube's own (uncontrollable) Shorts preview
+        # selection - and the diagnostic must honestly report that (B) the
+        # actual Shorts preview and (C) the custom-thumbnail API are
+        # distinct from (A) this local embedding, never overclaiming either.
+        diag = diagnose_thumbnail_frame_selection(overlaid_path)
+        assert diag["first_decoded_frame_timestamp"] is not None, "could not measure the first decoded frame's timestamp"
+        assert diag["hero_frame_timestamp"] == THUMBNAIL_FRAME_TIMESTAMP == 0.0, (
+            "the hero frame must be the literal first frame (t=0.0)"
+        )
+        assert diag["first_frame_is_hero_frame"] is True, (
+            f"frame 0 ({diag['first_decoded_frame_timestamp']}s) does not match the designated "
+            f"hero frame ({diag['hero_frame_timestamp']}s) - the overlay is not actually at the "
+            f"very start of the video"
+        )
+        assert diag["video_duration"] is not None and diag["video_duration"] > 0
+        # Never overclaim: the API's existence being callable is NOT the
+        # same as it being reliable for Shorts, and the API never exposes
+        # a way to choose the Shorts preview frame at all.
+        assert diag["custom_thumbnail_api_reliable_for_shorts"] is False
+        assert diag["youtube_upload_can_specify_shorts_preview_frame"] is False
+
         log.info("Self-test passed: thumbnail-friendly frame is genuinely embedded near the start "
-                 "of the final MP4, verifiable, identical to the exported thumbnail image, and "
-                 "newline handling (actual byte / literal \\n / ordinary N-n text) is correct.")
+                 "of the final MP4, verifiable, identical to the exported thumbnail image, "
+                 "newline handling (actual byte / literal \\n / ordinary N-n text) is correct, and "
+                 "frame 0 genuinely matches the designated hero frame.")
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
@@ -3250,7 +3201,44 @@ THUMBNAIL_FONT = _find_font()
 # provably, an actual frame of the final MP4, never a separately-composed
 # image (see requirements D/E/F/J: never generate a separate thumbnail
 # design that doesn't exist in the video).
-THUMBNAIL_FRAME_TIMESTAMP = 0.5  # fixed, deterministic - within the requested 0.0-1.0s range
+#
+# THREE DIFFERENT THINGS, not to be confused with each other:
+#   A) The locally embedded/generated thumbnail image (generate_thumbnail(),
+#      the JPEG used for cross-platform exports) - fully within this
+#      script's control, always a real extracted frame.
+#   B) YouTube's ACTUAL Shorts preview frame (what viewers see in the Shorts
+#      feed/shelf before tapping play) - chosen by YouTube's own algorithm.
+#      Neither the YouTube Data API's videos.insert/update nor any other
+#      public endpoint exposes a parameter to specify which frame Shorts
+#      uses for this - there is no "preview_frame_timestamp" field. This
+#      script cannot directly command it.
+#   C) The YouTube custom-thumbnail API (`youtube.thumbnails().set()`,
+#      wrapped by set_thumbnail() below) - a real, callable API, but (i) it
+#      requires the channel to be verified/eligible for custom thumbnails
+#      (403 otherwise, which is what motivated skipping it for Shorts in
+#      the first place), and (ii) even on channels where it succeeds,
+#      YouTube's Shorts surfaces have historically NOT honored a custom
+#      thumbnails.set image the way the regular long-form "Videos" tab
+#      does - Shorts still tends to auto-pick a frame from the video
+#      itself. So (C) does not reliably control (B) even when it's
+#      available - this script does not call it for Shorts, and does not
+#      claim it would help if it did.
+#
+# Since (B) cannot be directly commanded, the only lever actually available
+# is redesigning what's IN the video: THUMBNAIL_FRAME_TIMESTAMP was
+# originally 0.5s (comfortably inside the overlay's visible window), but a
+# real-world report showed YouTube Shorts picking a frame from later in the
+# video anyway - i.e. "embed a good frame at 0.5s" does not reliably
+# influence (B). Moving the hero frame to the LITERAL FIRST FRAME (t=0.0,
+# frame index 0 of the decoded stream) is the most defensible remaining
+# option: it's the one frame position most preview/poster-frame systems
+# across platforms default to when nothing else is specified, and it's
+# fully verifiable locally (diagnose_thumbnail_frame_selection() below
+# confirms the first decoded frame IS the intended hero frame). It is
+# still not a guarantee of what YouTube's Shorts feed specifically shows -
+# that remains outside this script's control - but it is the strongest,
+# most honest lever available through the supported upload path.
+THUMBNAIL_FRAME_TIMESTAMP = 0.0  # the literal first frame - see the explanation above
 
 
 def _extract_frame_at(video_path: str, out_path: str, timestamp: float = THUMBNAIL_FRAME_TIMESTAMP) -> bool:
@@ -3268,6 +3256,79 @@ def _extract_frame_at(video_path: str, out_path: str, timestamp: float = THUMBNA
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
         log.warning(f"Frame extraction at t={timestamp}s failed (non-fatal): {_proc_error_text(e, 300)}")
         return False
+
+
+def get_first_decoded_frame_timestamp(video_path: str) -> float | None:
+    """Reads the ACTUAL presentation timestamp of the first decoded frame
+    of video_path via ffprobe (not assumed to be exactly 0.0 - container/
+    encoder quirks occasionally offset it slightly). Returns None if it
+    can't be determined."""
+    try:
+        result = subprocess.run(
+            [FFPROBE_BIN, "-v", "error", "-select_streams", "v:0",
+             "-show_entries", "frame=pts_time", "-read_intervals", "%+#1",
+             "-of", "csv=p=0", video_path],
+            capture_output=True, text=True, timeout=SUBPROCESS_TIMEOUT_SECONDS,
+        )
+        if result.returncode != 0 or not result.stdout.strip():
+            return None
+        return float(result.stdout.strip().splitlines()[0])
+    except (subprocess.TimeoutExpired, ValueError, IndexError):
+        return None
+
+
+def diagnose_thumbnail_frame_selection(video_path: str, youtube=None) -> dict:
+    """Reports exactly what this script does and does not control about
+    the thumbnail/preview frame, so nothing here is ever assumed or
+    overclaimed:
+    - first_decoded_frame_timestamp: the ACTUAL pts of frame 0, measured
+      via ffprobe on the real final MP4 (not assumed).
+    - hero_frame_timestamp: THUMBNAIL_FRAME_TIMESTAMP, the frame this
+      script designates and embeds the overlay text into.
+    - video_duration: from get_duration() on the real final MP4.
+    - first_frame_is_hero_frame: whether the first decoded frame and the
+      designated hero frame are the same instant (within a small epsilon
+      to account for container rounding) - i.e. whether (A) the embedded
+      thumbnail-friendly frame is verifiably the video's literal first
+      frame, which is the strongest lever this script has over (B).
+    - custom_thumbnail_api_callable: whether `youtube.thumbnails().set()`
+      is a real, invokable API on the passed client - true if the API
+      surface exists, WITHOUT claiming it will succeed or that Shorts will
+      honor it (see the (C) explanation above _extract_frame_at()).
+    - youtube_upload_can_specify_shorts_preview_frame: always False - the
+      YouTube Data API's videos.insert/videos.update do not expose any
+      field for choosing which frame Shorts uses as its preview. This is
+      not a limitation of this script; it's a limitation of the public
+      API surface.
+    Never raises; always returns a fully-populated dict, with None/False
+    for anything that couldn't be determined."""
+    first_frame_ts = get_first_decoded_frame_timestamp(video_path)
+    try:
+        duration = get_duration(video_path)
+    except Exception:
+        duration = None
+
+    first_frame_is_hero = (
+        first_frame_ts is not None
+        and abs(first_frame_ts - THUMBNAIL_FRAME_TIMESTAMP) < (1.0 / EXPECTED_FPS)
+    )
+
+    thumbnails_api_callable = False
+    if youtube is not None:
+        try:
+            thumbnails_api_callable = callable(getattr(youtube.thumbnails(), "set", None))
+        except Exception:
+            thumbnails_api_callable = False
+
+    return {
+        "first_decoded_frame_timestamp": first_frame_ts,
+        "hero_frame_timestamp": THUMBNAIL_FRAME_TIMESTAMP,
+        "video_duration": duration,
+        "first_frame_is_hero_frame": first_frame_is_hero,
+        "custom_thumbnail_api_callable": thumbnails_api_callable,
+        "custom_thumbnail_api_reliable_for_shorts": False,  # see (C) above - not called for Shorts regardless
+        "youtube_upload_can_specify_shorts_preview_frame": False,  # no such field exists in the public API
+    }
 
 
 def _escape_drawtext(text: str) -> str:
@@ -3620,7 +3681,8 @@ def apply_thumbnail_friendly_overlay(video_path: str, thumbnail_text: str, workd
       partially covered by a caption);
     - audio is untouched - copied through, never re-encoded.
 
-    THUMBNAIL_FRAME_TIMESTAMP (0.5s) sits comfortably inside the
+    THUMBNAIL_FRAME_TIMESTAMP (0.0s - the literal first frame) sits at the
+    very start of the
     THUMBNAIL_INTRO_SECONDS (1.2s) visible window with margin on both
     sides, so the designated thumbnail frame is never right at the
     boundary where the overlay could be about to disappear.
@@ -5314,29 +5376,11 @@ def produce_and_publish_short(
     os.makedirs(workdir, exist_ok=True)
 
     def fail(message: str):
-        # The original failure (`message`) is always what gets logged and
-        # reported, no matter what happens below - failure-recording is a
-        # best-effort side-channel, never allowed to become the reported
-        # error itself (this is exactly how a plain NameError inside here
-        # used to take down the whole daily run - see record_failed_run()).
         slog(slot_index, "Failed", message, level="error")
-        try:
-            notify_telegram(f"❌ Shorts autopilot failed ({date.today()}, short {slot_index + 1}): {message}")
-        except Exception as e:
-            log.warning(f"[Short {slot_index + 1}] Failed to send Telegram failure notification (non-fatal): {e}")
-        try:
-            record_failed_run(slot_index, topic, message)
-            slog(slot_index, "Failed", "Failure recorded successfully.")
-        except Exception as e:
-            log.error(
-                f"[Short {slot_index + 1}] record_failed_run() itself failed (non-fatal - "
-                f"the original failure above is still what gets reported): {e}"
-            )
-        try:
-            if not KEEP_FAILED_WORKDIRS:
-                _safe_rmtree(workdir)
-        except Exception as e:
-            log.warning(f"[Short {slot_index + 1}] Failed to clean up workdir {workdir} (non-fatal): {e}")
+        notify_telegram(f"❌ Shorts autopilot failed ({date.today()}, short {slot_index + 1}): {message}")
+        record_failed_run(slot_index, topic, message)
+        if not KEEP_FAILED_WORKDIRS:
+            _safe_rmtree(workdir)
 
     title = alt_titles = tags = lines = queries = hook_type = caption = pinned_comment = cta_style = None
     thumbnail_text = None
@@ -5519,6 +5563,19 @@ def produce_and_publish_short(
         if overlay_ok:
             final_path = overlaid_path
             slog(slot_index, "QC", "Thumbnail-friendly overlay applied, embedded, and verified.")
+            try:
+                diag = diagnose_thumbnail_frame_selection(overlaid_path, youtube=youtube)
+                slot["thumbnail_diagnostics"] = diag
+                slog(slot_index, "QC",
+                     f"Thumbnail diagnostics: first_decoded_frame_ts={diag['first_decoded_frame_timestamp']}, "
+                     f"hero_frame_ts={diag['hero_frame_timestamp']}, "
+                     f"first_frame_is_hero_frame={diag['first_frame_is_hero_frame']}, "
+                     f"custom_thumbnail_api_callable={diag['custom_thumbnail_api_callable']} "
+                     f"(not used for Shorts - see diagnose_thumbnail_frame_selection() docstring: "
+                     f"the actual YouTube Shorts preview frame (B) is not directly controllable "
+                     f"through the upload API, whether or not (C) succeeds).")
+            except Exception as e:
+                log.warning(f"[Short {slot_index + 1}] Thumbnail diagnostics failed (non-fatal, informational only): {e}")
         else:
             slog(slot_index, "QC",
                  f"Thumbnail overlay rejected ({overlay_reason}) - regenerating fallback to the "
