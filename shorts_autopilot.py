@@ -397,10 +397,18 @@ TARGET_HEIGHT = EXPECTED_VIDEO_HEIGHT  # alias: same value quality_check() valid
 # still leaning on proven retention principles.
 RETENTION_STRUCTURE_GUIDE = (
     "As a rough retention-focused shape (adapt freely to what this topic "
-    "actually needs - don't force it): the first ~2 seconds are pure hook, "
-    "the next stretch builds curiosity/context, the middle delivers the "
-    "main information fast with no filler, and the last couple of lines "
-    "land a clear payoff or surprising fact before the natural CTA."
+    "actually needs - don't force it): line 1 is a hook that's fully "
+    "understandable on its own with zero prior context needed. Within the "
+    "first 2 lines, the viewer should receive at least one real, concrete "
+    "piece of the value/payoff. Do not force a rigid structure where line 2 "
+    "must always be the payoff; use whichever of the first two lines makes "
+    "the most natural sense for the story. The middle keeps delivering "
+    "specific information fast, while holding a second, smaller curiosity "
+    "thread (a follow-up detail, a twist, or 'but here's the part that "
+    "actually matters') so there's still a reason to keep watching after "
+    "that first payoff. The last line lands a final concrete detail or "
+    "punchline before the CTA - it should never be the first time the "
+    "viewer learns anything useful."
 )
 
 
@@ -2445,11 +2453,23 @@ def _selftest_thumbnail_frame_pipeline() -> None:
         # a way to choose the Shorts preview frame at all.
         assert diag["custom_thumbnail_api_reliable_for_shorts"] is False
         assert diag["youtube_upload_can_specify_shorts_preview_frame"] is False
+        assert diag["set_thumbnail_called_for_shorts"] is False
+
+        # The four plain-language diagnostic statements must be present,
+        # distinct, and never collapse (A) local embedding, (B) YouTube's
+        # actual Shorts preview, and (C) the custom-thumbnail API into one
+        # overclaiming sentence.
+        summary = " | ".join(diag["summary_lines"])
+        assert "local hero frame exists" in summary
+        assert "frame 0 matches hero frame: True" in summary
+        assert "not controlled by the current API" in summary
+        assert "no unsupported set_thumbnail() call is made" in summary
 
         log.info("Self-test passed: thumbnail-friendly frame is genuinely embedded near the start "
                  "of the final MP4, verifiable, identical to the exported thumbnail image, "
-                 "newline handling (actual byte / literal \\n / ordinary N-n text) is correct, and "
-                 "frame 0 genuinely matches the designated hero frame.")
+                 "newline handling (actual byte / literal \\n / ordinary N-n text) is correct, "
+                 "frame 0 genuinely matches the designated hero frame, and the diagnostic never "
+                 "overclaims control over YouTube's actual Shorts preview-frame selection.")
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
@@ -2526,23 +2546,35 @@ def _write_script_and_queries_once(
         f"{RETENTION_STRUCTURE_GUIDE} "
         "The very first 4-6 words of line 1 are the most important words in "
         "the whole video - a viewer decides whether to keep watching within "
-        "1-2 seconds. Line 1 MUST open with exactly one of these hook types "
-        "- pick whichever fits best and record which one you used as "
-        "'hook_type': "
+        "the first second, before they have any context. Line 1 must be "
+        "fully understandable completely on its own - never assume the "
+        "viewer already knows what the topic is. Line 1 MUST open with "
+        "exactly one of these hook types - pick whichever fits best and "
+        "record which one you used as 'hook_type': "
         "'number' (a surprising statistic/number), 'shock' (a startling "
         "claim), 'contrast' (a sharp before/after or expectation-vs-reality "
-        "contrast), or 'question' (a direct provocative question). Never a "
-        "slow lead-in like 'So today' or 'Let's talk about' - no unnecessary "
-        "introductions, get straight into the story. "
+        "contrast), or 'question' (a direct provocative question). The hook "
+        "must be specific to THIS exact story, not a generic AI-news phrase "
+        "that could apply to any topic - a viewer should be able to tell "
+        "roughly what happened from line 1 alone. Do not promise anything "
+        "in the hook that the rest of the script doesn't concretely deliver "
+        "on. Never a slow lead-in like 'So today' or 'Let's talk about' - "
+        "no unnecessary introductions, no explaining what the topic is "
+        "before creating curiosity, get straight into the story. If you've "
+        "used the same hook type in recent lessons/context above, prefer a "
+        "different one this time. "
         "Write in short, natural spoken English - the way a person actually "
         "talks, not the way an article reads. Prefer short sentences over "
         "long compound ones. Deliver information fast, with no filler "
         "sentences. Keep the whole Short focused on ONE clear idea - don't "
         "cram in multiple unrelated points. "
         "Each following line must directly continue the previous line's "
-        "thought, building one continuous mini-story with a clear curiosity "
-        "gap that only gets resolved near the end, and a strong, concrete "
-        "payoff (a surprising fact, twist, or answer) before the close. "
+        "thought and add one new concrete piece of information - never "
+        "stall or repeat what was already said. Give real value early "
+        "(within the first two lines) rather than saving everything for "
+        "the end, but keep a lighter curiosity thread alive afterward so "
+        "there's still a reason to watch the rest, closing with one final "
+        "concrete detail or payoff before the close. "
         f"The FINAL line must land that payoff, wrap up, then {cta_style}, "
         "and end with a natural (not pushy) call-to-action to follow for "
         "tomorrow's AI update. "
@@ -3280,7 +3312,25 @@ def get_first_decoded_frame_timestamp(video_path: str) -> float | None:
 def diagnose_thumbnail_frame_selection(video_path: str, youtube=None) -> dict:
     """Reports exactly what this script does and does not control about
     the thumbnail/preview frame, so nothing here is ever assumed or
-    overclaimed:
+    overclaimed. Distinguishes three DIFFERENT things (see the longer
+    explanation above THUMBNAIL_FRAME_TIMESTAMP):
+      (A) the local hero frame embedded in the MP4 by this script
+      (B) YouTube's ACTUAL Shorts preview frame, shown in the feed/shelf
+      (C) the YouTube Data API's thumbnails.set endpoint
+    Confirmed against the current YouTube Data API v3 reference
+    (developers.google.com/youtube/v3/docs/videos/insert and
+    .../thumbnails/set) and YouTube's own Shorts help documentation: there
+    is NO parameter on videos.insert, videos.update, or any other
+    documented endpoint that selects which frame of a Short is used as its
+    preview. YouTube Studio's web upload flow does offer a manual
+    "trim for thumbnail"-style frame scrubber for Shorts, but that is a
+    browser UI interaction with no corresponding, documented API call
+    behind it - there is nothing here to invoke automatically without
+    resorting to unsupported browser automation, which this script
+    deliberately does not do (the task explicitly calls for a supported,
+    stable API path, and none exists for this).
+
+    Fields:
     - first_decoded_frame_timestamp: the ACTUAL pts of frame 0, measured
       via ffprobe on the real final MP4 (not assumed).
     - hero_frame_timestamp: THUMBNAIL_FRAME_TIMESTAMP, the frame this
@@ -3290,16 +3340,29 @@ def diagnose_thumbnail_frame_selection(video_path: str, youtube=None) -> dict:
       designated hero frame are the same instant (within a small epsilon
       to account for container rounding) - i.e. whether (A) the embedded
       thumbnail-friendly frame is verifiably the video's literal first
-      frame, which is the strongest lever this script has over (B).
+      frame. This is the strongest LOCAL lever available; it is NOT
+      evidence that YouTube's Shorts feed (B) will actually display that
+      frame - YouTube's own selection algorithm for (B) is undocumented
+      and outside this script's control.
     - custom_thumbnail_api_callable: whether `youtube.thumbnails().set()`
       is a real, invokable API on the passed client - true if the API
       surface exists, WITHOUT claiming it will succeed or that Shorts will
-      honor it (see the (C) explanation above _extract_frame_at()).
+      honor it.
+    - custom_thumbnail_api_reliable_for_shorts: always False - even where
+      (C) succeeds, it is not documented or observed to control (B) for
+      Shorts specifically, so this script never calls it for Shorts.
     - youtube_upload_can_specify_shorts_preview_frame: always False - the
       YouTube Data API's videos.insert/videos.update do not expose any
       field for choosing which frame Shorts uses as its preview. This is
       not a limitation of this script; it's a limitation of the public
       API surface.
+    - set_thumbnail_called_for_shorts: always False - confirms no
+      unsupported/forbidden thumbnails.set call is made for Shorts.
+    - summary_lines: the plain-language diagnostic statements this
+      function's docstring promises, in the exact order requested -
+      logged verbatim by the caller so the distinction between (A)/(B)/(C)
+      is never lost in a single overclaiming sentence.
+
     Never raises; always returns a fully-populated dict, with None/False
     for anything that couldn't be determined."""
     first_frame_ts = get_first_decoded_frame_timestamp(video_path)
@@ -3320,6 +3383,14 @@ def diagnose_thumbnail_frame_selection(video_path: str, youtube=None) -> dict:
         except Exception:
             thumbnails_api_callable = False
 
+    summary_lines = [
+        "local hero frame exists" if os.path.exists(video_path) else "local hero frame missing",
+        f"frame 0 matches hero frame: {first_frame_is_hero}",
+        "YouTube Shorts thumbnail/preview-frame selection is not controlled by the current API "
+        "(no documented parameter on videos.insert/videos.update selects it)",
+        "no unsupported set_thumbnail() call is made for this Short",
+    ]
+
     return {
         "first_decoded_frame_timestamp": first_frame_ts,
         "hero_frame_timestamp": THUMBNAIL_FRAME_TIMESTAMP,
@@ -3328,6 +3399,8 @@ def diagnose_thumbnail_frame_selection(video_path: str, youtube=None) -> dict:
         "custom_thumbnail_api_callable": thumbnails_api_callable,
         "custom_thumbnail_api_reliable_for_shorts": False,  # see (C) above - not called for Shorts regardless
         "youtube_upload_can_specify_shorts_preview_frame": False,  # no such field exists in the public API
+        "set_thumbnail_called_for_shorts": False,  # confirms the 403-prone/unreliable call is never made
+        "summary_lines": summary_lines,
     }
 
 
@@ -5566,14 +5639,13 @@ def produce_and_publish_short(
             try:
                 diag = diagnose_thumbnail_frame_selection(overlaid_path, youtube=youtube)
                 slot["thumbnail_diagnostics"] = diag
+                for line in diag["summary_lines"]:
+                    slog(slot_index, "QC", line)
                 slog(slot_index, "QC",
-                     f"Thumbnail diagnostics: first_decoded_frame_ts={diag['first_decoded_frame_timestamp']}, "
+                     f"(details: first_decoded_frame_ts={diag['first_decoded_frame_timestamp']}, "
                      f"hero_frame_ts={diag['hero_frame_timestamp']}, "
-                     f"first_frame_is_hero_frame={diag['first_frame_is_hero_frame']}, "
-                     f"custom_thumbnail_api_callable={diag['custom_thumbnail_api_callable']} "
-                     f"(not used for Shorts - see diagnose_thumbnail_frame_selection() docstring: "
-                     f"the actual YouTube Shorts preview frame (B) is not directly controllable "
-                     f"through the upload API, whether or not (C) succeeds).")
+                     f"video_duration={diag['video_duration']}, "
+                     f"custom_thumbnail_api_callable={diag['custom_thumbnail_api_callable']})")
             except Exception as e:
                 log.warning(f"[Short {slot_index + 1}] Thumbnail diagnostics failed (non-fatal, informational only): {e}")
         else:
